@@ -19,4 +19,6 @@ export type DeployResult = {
   tokenUrl: string;
   buyAmountSol: number;
   idempotencyKey: string;
+  bundleId?: string;
+  signatures?: string[];
 };

@@ -10,7 +10,32 @@ cp .env.example .env
 npm run dev
 ```
 
-`CREATOR_PRIVATE_KEY` accepts the base58 secret-key format used by PumpDev's examples. The service never returns or logs it.
+Set `WALLET_ENCRYPTION_KEY` to 64 random hexadecimal characters (`openssl rand -hex 32`) and keep a secure backup. A lost key makes encrypted wallets unrecoverable. The fresh `data/deployer.sqlite` is used for configuration and logs; the previous `data/idempotency.sqlite` is left untouched.
+
+Configure wallets before deploying. Wallet 1 creates the token. Private keys are entered through a hidden prompt or standard input, never as command arguments.
+
+```sh
+npm run config -- wallet add 0.1
+npm run config -- wallet add 0.2
+npm run config -- wallet list
+npm run config -- wallet set-amount 2 0.25
+npm run config -- wallet move 2 1
+npm run config -- wallet remove 2
+npm run config -- wallet set-sell 1 30 50
+npm run config -- wallet set-sell 2 0 100
+npm run config -- mode bundle
+npm run config -- tip 0.03
+npm run config -- show
+```
+
+Single mode uses wallet 1 through standard RPC; amount `0` creates without a buy. Bundle mode uses Jito with up to four wallets and requires at least two positive buy amounts. Any wallet set to `0` remains configured but skips its buy. Use `mode single` to switch back.
+
+The sell rule uses `<hold-seconds> <percent>` per wallet. The hold starts when that wallet's buy confirms on-chain; `0` seconds means sell immediately, and `0` percent disables auto-sell. Rules apply only to future deployments when jobs are created. Pending jobs use the wallet's latest settings, and removing a wallet cancels its pending sells. Existing Butler Blue V deployments are not scheduled retroactively. The server polls durable jobs from SQLite after startup, builds sell transactions via PumpDev `/api/trade-local`, signs locally, and submits through standard RPC. An uncertain sell signature remains pending for inspection and is never rebuilt automatically.
+
+```sh
+npm run config -- sells list
+npm run config -- sells inspect 1
+```
 
 ## Deploy a token
 
@@ -33,7 +58,19 @@ curl -X POST http://localhost:3000/api/deploy \
   }'
 ```
 
-The request mirrors Pump.fun's create form fields. `description`, `twitter`, `telegram`, `website`, `coin_community`, and `createdOn` are optional; `showName` defaults to `true` and `createdOn` defaults to `https://pump.fun`. Optional fields are included in the uploaded metadata JSON using Pump.fun's field names. PumpDev generates the mint address normally, without vanity-address grinding. The image and generated `metadata.json` are uploaded through Pinata's public Files API (`POST https://uploads.pinata.cloud/v3/files`). `BUY_AMOUNT_SOL=0` creates without a dev buy; a positive value is included in PumpDev's single standard-RPC transaction.
+The request mirrors Pump.fun's create form fields. `description`, `twitter`, `telegram`, `website`, `coin_community`, and `createdOn` are optional; `showName` defaults to `true` and `createdOn` defaults to `https://pump.fun`. Optional fields are included in the uploaded metadata JSON using Pump.fun's field names. PumpDev generates the mint address normally. The image and generated `metadata.json` are uploaded through Pinata's public Files API (`POST https://uploads.pinata.cloud/v3/files`). Buy amounts are configured per wallet in SQLite, not in the request.
+
+Each authenticated and valid deployment request is recorded in the `request_log` table in `data/deployer.sqlite`. The log includes the request fields, idempotency key, request hash, image MIME type, image base64 length, and timestamp. The image base64 content and all authentication or wallet secrets are excluded.
+
+Before sending a Jito bundle, the service stores its mint and signed transaction signatures in `uncertain_submission`, then records the bundle ID when Jito accepts it. The API returns `200` only after Solana RPC confirms the create and buy transactions and finds the mint account. If confirmation is unresolved, it returns `202` with the saved identifiers. A retry with the same idempotency key checks the saved submission and never sends another bundle.
+
+Inspect an unresolved submission without modifying the database:
+
+```sh
+npm run config -- submission <idempotency-key>
+```
+
+The Butler Blue V submission from before this fix has no saved mint or signatures. It remains blocked as a legacy unresolved row; obtain its mint or create signature from the token page for manual reconciliation. Do not retry it with a new key.
 
 ## Checks
 

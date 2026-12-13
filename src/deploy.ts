@@ -5,7 +5,8 @@ import { metadataFile, fileFromBuffer, type PinataClient } from './pinata.js';
 import type { PumpDevClient } from './pumpdev.js';
 import type { SolanaClient } from './solana.js';
 import type { DeployRequest, DeployResult } from './types.js';
-import type { IdempotencyStore } from './idempotency.js';
+import type { IdempotencyStore, RequestAudit, BundleSubmission } from './idempotency.js';
+import type { WalletStore } from './wallets.js';
 
 export function buildMetadata(request: DeployRequest, imageUri: string) {
   return {
@@ -26,9 +27,22 @@ export function requestHash(request: DeployRequest): string {
   return createHash('sha256').update(JSON.stringify(request)).digest('hex');
 }
 
-export function createDeployer(config: Config, deps: { pinata: PinataClient; pumpdev: PumpDevClient; solana: SolanaClient; idempotency: IdempotencyStore }) {
+export class SubmissionInconclusiveError extends Error {
+  constructor(readonly submission: BundleSubmission) {
+    super('Bundle submission is unresolved; inspect saved signatures before retrying');
+  }
+}
+
+function completedBundle(submission: BundleSubmission): DeployResult {
+  return { mint: submission.mint, signature: submission.signatures[0], signatures: submission.signatures, ...(submission.bundleId ? { bundleId: submission.bundleId } : {}), metadataUri: submission.metadataUri, tokenUrl: `https://pump.fun/${submission.mint}`, buyAmountSol: submission.buyAmountSol, idempotencyKey: submission.key };
+}
+
+export function createDeployer(config: Config, deps: { pinata: PinataClient; pumpdev: PumpDevClient; solana: SolanaClient; idempotency: IdempotencyStore; wallets: Pick<WalletStore, 'snapshot'> }) {
   const inFlight = new Map<string, { requestHash: string; promise: Promise<DeployResult> }>();
   return {
+    logRequest(audit: RequestAudit): void {
+      deps.idempotency.logRequest(audit);
+    },
     async deploy(key: string, request: DeployRequest): Promise<DeployResult> {
       const hash = requestHash(request);
       const previous = deps.idempotency.get(key);
@@ -41,23 +55,69 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
         if (running.requestHash !== hash) throw new Error('Idempotency-Key was already used with a different request');
         return running.promise;
       }
+      const submission = deps.idempotency.getSubmission(key);
+      if (submission) {
+        if (submission.requestHash !== hash) throw new Error('Idempotency-Key was already used with a different request');
+        if (!submission.mint || !submission.signatures.length) throw new Error('Idempotency-Key has a legacy unresolved submission; manual reconciliation is required');
+        if (await deps.solana.checkBundle(submission) === 'confirmed') {
+          const result = completedBundle(submission);
+          deps.idempotency.save(key, hash, result);
+          return result;
+        }
+        throw new SubmissionInconclusiveError(submission);
+      }
       const operation = (async () => {
+        const settings = deps.wallets.snapshot();
+        const [creator, ...additional] = settings.wallets;
+        if (!creator) throw new Error('No creator wallet configured; add wallet 1 using the CLI');
+        const buyers = additional.filter(wallet => wallet.amountSol > 0);
+        if (settings.mode === 'bundle' && (Number(creator.amountSol > 0) + buyers.length < 2)) throw new Error('Bundle mode requires at least two wallets with positive buy amounts');
         const image = decodeImage(request.imageBase64, request.imageMimeType, config);
         const imageUri = await deps.pinata.uploadFile(fileFromBuffer(image.buffer, image.filename, image.mimeType));
         const metadata = buildMetadata(request, imageUri);
         const metadataUri = await deps.pinata.uploadFile(metadataFile(metadata));
         const pumpPayload: Record<string, unknown> = {
-          publicKey: deps.solana.publicKey,
+          publicKey: creator.publicKey,
           name: request.name,
           symbol: request.symbol,
           uri: metadataUri,
           slippage: config.SLIPPAGE,
           priorityFee: config.PRIORITY_FEE
         };
-        if (config.BUY_AMOUNT_SOL > 0) pumpPayload.buyAmountSol = config.BUY_AMOUNT_SOL;
-        const created = await deps.pumpdev.createToken(pumpPayload);
-        const signature = await deps.solana.signAndSend(created.transaction, created.mintSecretKey);
-        const result: DeployResult = { mint: created.mint, signature, metadataUri, tokenUrl: `https://pump.fun/${created.mint}`, buyAmountSol: config.BUY_AMOUNT_SOL, idempotencyKey: key };
+        if (creator.amountSol > 0) pumpPayload.buyAmountSol = creator.amountSol;
+        let result: DeployResult;
+        if (settings.mode === 'bundle') {
+          pumpPayload.jitoTip = settings.jitoTipSol;
+          pumpPayload.additionalBuyers = buyers.map(wallet => ({ publicKey: wallet.publicKey, amountSol: wallet.amountSol }));
+          const created = await deps.pumpdev.createBundle(pumpPayload);
+          try {
+            await deps.solana.submitBundle(created, [creator, ...buyers], {
+              beforeSend(mint, signatures) {
+                const buyingWallets = [creator, ...buyers].filter(wallet => wallet.amountSol > 0);
+                deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures, metadataUri, buyAmountSol: creator.amountSol }, buyingWallets.map((wallet, index) => ({ walletPublicKey: wallet.publicKey, buySignature: signatures[index + 1], sellPercent: wallet.sellPercent })));
+              },
+              onBundleId(bundleId) { deps.idempotency.setBundleId(key, bundleId); }
+            });
+          } catch (error) {
+            const pending = deps.idempotency.getSubmission(key);
+            if (pending) throw new SubmissionInconclusiveError(pending);
+            throw error;
+          }
+          result = completedBundle(deps.idempotency.getSubmission(key)!);
+        } else {
+          const created = await deps.pumpdev.createToken(pumpPayload);
+          let signature: string;
+          try {
+            signature = await deps.solana.signAndSend(created.transaction, created.mintSecretKey, creator, (mint, signed) => {
+              deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures: [signed], metadataUri, buyAmountSol: creator.amountSol }, creator.amountSol > 0 ? [{ walletPublicKey: creator.publicKey, buySignature: signed, sellPercent: creator.sellPercent }] : []);
+            });
+          } catch (error) {
+            const pending = deps.idempotency.getSubmission(key);
+            if (pending) throw new SubmissionInconclusiveError(pending);
+            throw error;
+          }
+          result = { mint: created.mint, signature, metadataUri, tokenUrl: `https://pump.fun/${created.mint}`, buyAmountSol: creator.amountSol, idempotencyKey: key };
+        }
         deps.idempotency.save(key, hash, result);
         return result;
       })();
