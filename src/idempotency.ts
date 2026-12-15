@@ -3,6 +3,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { DeployResult } from './types.js';
 import { SELL_JOBS_SCHEMA, type SellIntent } from './sells.js';
+import { BUY_JOBS_SCHEMA, type BuyIntent } from './buys.js';
 
 export type RequestAudit = {
   idempotencyKey: string;
@@ -25,7 +26,7 @@ export type IdempotencyStore = {
   save(key: string, requestHash: string, result: DeployResult): void;
   logRequest(audit: RequestAudit): void;
   getSubmission(key: string): BundleSubmission | undefined;
-  reserveSubmission(submission: BundleSubmission, sellIntents?: SellIntent[]): void;
+  reserveSubmission(submission: BundleSubmission, sellIntents?: SellIntent[], buyIntents?: BuyIntent[]): void;
   setBundleId(key: string, bundleId: string): void;
 };
 
@@ -49,6 +50,7 @@ export function createIdempotencyStore(dataDir: string): IdempotencyStore {
   db.exec('CREATE TABLE IF NOT EXISTS request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL, request_hash TEXT NOT NULL, request_json TEXT NOT NULL, received_at TEXT NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS uncertain_submission (key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, created_at TEXT NOT NULL)');
   db.exec(SELL_JOBS_SCHEMA);
+  db.exec(BUY_JOBS_SCHEMA);
   const columns = db.pragma('table_info(uncertain_submission)') as { name: string }[];
   for (const [name, type] of [['mint', 'TEXT'], ['signatures_json', 'TEXT'], ['metadata_uri', 'TEXT'], ['buy_amount_sol', 'REAL'], ['bundle_id', 'TEXT']]) {
     if (!columns.some(column => column.name === name)) db.exec(`ALTER TABLE uncertain_submission ADD COLUMN ${name} ${type}`);
@@ -59,9 +61,11 @@ export function createIdempotencyStore(dataDir: string): IdempotencyStore {
   const uncertain = db.prepare('SELECT * FROM uncertain_submission WHERE key = ?');
   const reserve = db.prepare('INSERT INTO uncertain_submission (key, request_hash, created_at, mint, signatures_json, metadata_uri, buy_amount_sol) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const insertSell = db.prepare('INSERT OR IGNORE INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature) VALUES (?, ?, ?, ?)');
-  const reserveWithSells = db.transaction((submission: BundleSubmission, intents: SellIntent[]) => {
+  const insertBuy = db.prepare('INSERT OR IGNORE INTO buy_jobs (idempotency_key, mint, create_signature, wallet_public_key, amount_sol, delay_seconds, sell_percent) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const reserveWithSells = db.transaction((submission: BundleSubmission, intents: SellIntent[], buyIntents: BuyIntent[]) => {
     reserve.run(submission.key, submission.requestHash, new Date().toISOString(), submission.mint, JSON.stringify(submission.signatures), submission.metadataUri, submission.buyAmountSol);
     for (const intent of intents) if (intent.sellPercent > 0) insertSell.run(submission.key, submission.mint, intent.walletPublicKey, intent.buySignature);
+    for (const intent of buyIntents) insertBuy.run(submission.key, submission.mint, submission.signatures[0], intent.walletPublicKey, intent.amountSol, intent.delaySeconds, intent.sellPercent);
   });
   const setBundle = db.prepare('UPDATE uncertain_submission SET bundle_id = ? WHERE key = ?');
   return {
@@ -76,7 +80,7 @@ export function createIdempotencyStore(dataDir: string): IdempotencyStore {
       log.run(audit.idempotencyKey, audit.requestHash, JSON.stringify(audit.request), new Date().toISOString());
     },
     getSubmission(key) { return submissionFromRow(uncertain.get(key) as Parameters<typeof submissionFromRow>[0]); },
-    reserveSubmission(submission, intents = []) { reserveWithSells(submission, intents); },
+    reserveSubmission(submission, intents = [], buyIntents = []) { reserveWithSells(submission, intents, buyIntents); },
     setBundleId(key, bundleId) { setBundle.run(bundleId, key); }
   };
 }

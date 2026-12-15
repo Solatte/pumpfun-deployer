@@ -9,6 +9,7 @@ import { createPumpDevClient } from './pumpdev.js';
 import { createSolanaClient } from './solana.js';
 import { createWalletStore } from './wallets.js';
 import { createSellStore, createSellWorker } from './sells.js';
+import { createBuyStore, createBuyWorker } from './buys.js';
 
 const optionalUrl = z.preprocess((value) => value === '' ? undefined : value, z.string().url().optional());
 
@@ -53,7 +54,11 @@ export function createApp(config: Config, startWorker = false) {
     idempotency: createIdempotencyStore(config.DATA_DIR),
     wallets
   });
-  if (startWorker) createSellWorker(config, createSellStore(config.DATA_DIR), wallets, pumpdev).start();
+  if (startWorker) {
+    const sells = createSellStore(config.DATA_DIR);
+    createBuyWorker(config, createBuyStore(config.DATA_DIR), wallets, pumpdev, sells).start();
+    createSellWorker(config, sells, wallets, pumpdev).start();
+  }
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
   app.post('/api/deploy', auth(config.AUTHORIZATION_KEY), async (req, res) => {
     const key = req.header('idempotency-key');

@@ -6,7 +6,7 @@ import { Keypair } from '@solana/web3.js';
 import { requestHash, SubmissionInconclusiveError } from '../src/deploy.js';
 
 const keypair = Keypair.generate();
-const wallet = (amountSol: number) => ({ publicKey: keypair.publicKey.toBase58(), keypair, amountSol, sellHoldSeconds: 0, sellPercent: 0 });
+const wallet = (amountSol: number) => ({ publicKey: keypair.publicKey.toBase58(), keypair, amountSol, buyDelaySeconds: 0, sellHoldSeconds: 0, sellPercent: 0 });
 
 function store(): IdempotencyStore {
   const values = new Map<string, { requestHash: string; result: any }>();
@@ -164,5 +164,113 @@ describe('deployment orchestration', () => {
     resolveCreate({ transaction: 'tx', mint: 'Mint', mintSecretKey: 'mint-secret' });
     await expect(Promise.all([first, second])).resolves.toHaveLength(2);
     expect(createToken).toHaveBeenCalledOnce();
+  });
+  it('creates immediately without buying and reserves separate delayed buys before broadcast', async () => {
+    const second = Keypair.generate();
+    let reserved: any;
+    const idempotency = store();
+    idempotency.reserveSubmission = (submission, sells, buys) => {
+      reserved = submission;
+      expect(sells).toEqual([]);
+      expect(buys).toEqual([
+        { walletPublicKey: keypair.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 30, sellPercent: 25 },
+        { walletPublicKey: second.publicKey.toBase58(), amountSol: 0.2, delaySeconds: 60, sellPercent: 50 }
+      ]);
+    };
+    const createToken = vi.fn(async (payload: Record<string, unknown>) => {
+      expect(payload).not.toHaveProperty('buyAmountSol');
+      expect(payload).not.toHaveProperty('additionalBuyers');
+      expect(payload).not.toHaveProperty('jitoTip');
+      return { transaction: 'tx', mint: 'Mint', mintSecretKey: 'secret' };
+    });
+    const submitBundle = vi.fn();
+    const deployer = createDeployer(testConfig(), {
+      pinata: { uploadFile: vi.fn(async (file: File) => file.name === 'metadata.json' ? 'metadata' : 'image') },
+      pumpdev: { createToken, createBundle: vi.fn() },
+      solana: { signAndSend: vi.fn(async (_tx, _secret, _wallet, beforeSend) => { beforeSend?.('Mint', 'create-sig'); expect(reserved?.signatures).toEqual(['create-sig']); return 'create-sig'; }), submitBundle, checkBundle: vi.fn() },
+      idempotency,
+      wallets: { snapshot: () => ({ mode: 'bundle', jitoTipSol: 0.03, wallets: [
+        { ...wallet(0.1), buyDelaySeconds: 30, sellPercent: 25 },
+        { publicKey: second.publicKey.toBase58(), keypair: second, amountSol: 0.2, buyDelaySeconds: 60, sellHoldSeconds: 0, sellPercent: 50 }
+      ] }) }
+    });
+    await expect(deployer.deploy('delayed', request)).resolves.toMatchObject({ mint: 'Mint', buyAmountSol: 0, signature: 'create-sig' });
+    expect(submitBundle).not.toHaveBeenCalled();
+  });
+  it('bundles zero-delay creator and buyer, then schedules only the delayed buyer', async () => {
+    const second = Keypair.generate();
+    const third = Keypair.generate();
+    let submission: ReturnType<IdempotencyStore['getSubmission']>;
+    const idempotency = store();
+    idempotency.reserveSubmission = (value, sells, buys) => {
+      submission = value;
+      expect(value.signatures).toEqual(['create-sig', 'creator-buy', 'buyer-buy']);
+      expect(sells).toEqual([
+        { walletPublicKey: keypair.publicKey.toBase58(), buySignature: 'creator-buy', sellPercent: 25 },
+        { walletPublicKey: second.publicKey.toBase58(), buySignature: 'buyer-buy', sellPercent: 50 }
+      ]);
+      expect(buys).toEqual([{ walletPublicKey: third.publicKey.toBase58(), amountSol: 0.3, delaySeconds: 3, sellPercent: 100 }]);
+    };
+    idempotency.getSubmission = () => submission;
+    idempotency.setBundleId = (_key, bundleId) => { if (submission) submission.bundleId = bundleId; };
+    const createBundle = vi.fn(async (payload: Record<string, unknown>) => {
+      expect(payload).toMatchObject({ buyAmountSol: 0.1, additionalBuyers: [{ publicKey: second.publicKey.toBase58(), amountSol: 0.2 }] });
+      return { mint: 'Mint', mintSecretKey: 'secret', transactions: [] };
+    });
+    const submitBundle = vi.fn(async (_bundle, wallets, callbacks) => {
+      expect(wallets.map((item: { publicKey: string }) => item.publicKey)).toEqual([keypair.publicKey.toBase58(), second.publicKey.toBase58()]);
+      callbacks.beforeSend('Mint', ['create-sig', 'creator-buy', 'buyer-buy']);
+      callbacks.onBundleId('bundle-id');
+      return { bundleId: 'bundle-id', signatures: ['create-sig', 'creator-buy', 'buyer-buy'] };
+    });
+    const deployer = createDeployer(testConfig(), {
+      pinata: { uploadFile: vi.fn(async (file: File) => file.name === 'metadata.json' ? 'metadata' : 'image') },
+      pumpdev: { createToken: vi.fn(), createBundle },
+      solana: { signAndSend: vi.fn(), submitBundle, checkBundle: vi.fn(async () => 'confirmed') },
+      idempotency,
+      wallets: { snapshot: () => ({ mode: 'bundle', jitoTipSol: 0.03, wallets: [
+        { ...wallet(0.1), sellPercent: 25 },
+        { publicKey: second.publicKey.toBase58(), keypair: second, amountSol: 0.2, buyDelaySeconds: 0, sellHoldSeconds: 0, sellPercent: 50 },
+        { publicKey: third.publicKey.toBase58(), keypair: third, amountSol: 0.3, buyDelaySeconds: 3, sellHoldSeconds: 0, sellPercent: 100 }
+      ] }) }
+    });
+    await expect(deployer.deploy('mixed', request)).resolves.toMatchObject({ bundleId: 'bundle-id', signatures: ['create-sig', 'creator-buy', 'buyer-buy'] });
+    expect(createBundle).toHaveBeenCalledOnce();
+    expect(submitBundle).toHaveBeenCalledOnce();
+  });
+  it('bundles an immediate additional buyer while the creator waits', async () => {
+    const second = Keypair.generate();
+    let submission: ReturnType<IdempotencyStore['getSubmission']>;
+    const idempotency = store();
+    idempotency.reserveSubmission = (value, sells, buys) => {
+      submission = value;
+      expect(value.buyAmountSol).toBe(0);
+      expect(sells).toEqual([{ walletPublicKey: second.publicKey.toBase58(), buySignature: 'buyer-buy', sellPercent: 0 }]);
+      expect(buys).toEqual([{ walletPublicKey: keypair.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 10, sellPercent: 0 }]);
+    };
+    idempotency.getSubmission = () => submission;
+    idempotency.setBundleId = (_key, bundleId) => { if (submission) submission.bundleId = bundleId; };
+    const createBundle = vi.fn(async (payload: Record<string, unknown>) => {
+      expect(payload).not.toHaveProperty('buyAmountSol');
+      expect(payload).toHaveProperty('additionalBuyers', [{ publicKey: second.publicKey.toBase58(), amountSol: 0.2 }]);
+      return { mint: 'Mint', mintSecretKey: 'secret', transactions: [] };
+    });
+    const submitBundle = vi.fn(async (_bundle, wallets, callbacks) => {
+      expect(wallets[0].amountSol).toBe(0);
+      callbacks.beforeSend('Mint', ['create-sig', 'buyer-buy']);
+      callbacks.onBundleId('bundle-id');
+      return { bundleId: 'bundle-id', signatures: ['create-sig', 'buyer-buy'] };
+    });
+    const deployer = createDeployer(testConfig(), {
+      pinata: { uploadFile: vi.fn(async (file: File) => file.name === 'metadata.json' ? 'metadata' : 'image') },
+      pumpdev: { createToken: vi.fn(), createBundle },
+      solana: { signAndSend: vi.fn(), submitBundle, checkBundle: vi.fn(async () => 'confirmed') },
+      idempotency,
+      wallets: { snapshot: () => ({ mode: 'bundle', jitoTipSol: 0.03, wallets: [
+        { ...wallet(0.1), buyDelaySeconds: 10 },
+        { publicKey: second.publicKey.toBase58(), keypair: second, amountSol: 0.2, buyDelaySeconds: 0, sellHoldSeconds: 0, sellPercent: 0 }
+      ] }) }
+    });
+    await expect(deployer.deploy('creator-waits', request)).resolves.toMatchObject({ bundleId: 'bundle-id', buyAmountSol: 0, signatures: ['create-sig', 'buyer-buy'] });
   });
 });

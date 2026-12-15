@@ -22,6 +22,10 @@ describe('wallet configuration', () => {
       expect(store.snapshot().wallets[0].publicKey).toBe(keys[1].publicKey.toBase58());
       store.setSell(1, 15, 50);
       expect(store.list()[0]).toMatchObject({ sellHoldSeconds: 15, sellPercent: 50 });
+      store.setBuyDelay(1, 30);
+      expect(store.snapshot().wallets[0].buyDelaySeconds).toBe(30);
+      expect(() => store.setBuyDelay(1, -1)).toThrow();
+      expect(() => store.setBuyDelay(1, 1.5)).toThrow();
       expect(() => store.setSell(1, -1, 50)).toThrow();
       expect(() => store.setSell(1, 1, 101)).toThrow();
       store.setAmount(2, 0);

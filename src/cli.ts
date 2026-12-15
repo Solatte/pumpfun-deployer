@@ -4,9 +4,10 @@ import { createWalletStore } from './wallets.js';
 import { readBundleSubmission } from './idempotency.js';
 import { createSolanaClient } from './solana.js';
 import { createSellStore } from './sells.js';
+import { createBuyStore } from './buys.js';
 
 const [group, action, ...args] = process.argv.slice(2);
-const usage = 'Usage: npm run config -- wallet list | wallet add <amount-sol> | wallet remove <position> | wallet move <from> <to> | wallet set-amount <position> <amount-sol> | wallet set-sell <position> <hold-seconds> <percent> | sells list | sells inspect <job-id> | mode <single|bundle> | tip <sol> | show | submission <idempotency-key>';
+const usage = 'Usage: npm run config -- wallet list | wallet add <amount-sol> | wallet remove <position> | wallet move <from> <to> | wallet set-amount <position> <amount-sol> | wallet set-buy-delay <position> <seconds> | wallet set-sell <position> <hold-seconds> <percent> | buys list | buys inspect <job-id> | sells list | sells inspect <job-id> | mode <single|bundle> | tip <sol> | show | submission <idempotency-key>';
 const integer = (value: string) => { const n = Number(value); if (!Number.isInteger(n)) throw new Error('Invalid wallet position'); return n; };
 const number = (value: string) => { const n = Number(value); if (!value || !Number.isFinite(n)) throw new Error('Invalid SOL amount'); return n; };
 
@@ -55,6 +56,17 @@ async function main() {
     }));
     return;
   }
+  if (group === 'buys' && action === 'list' && args.length === 0) {
+    console.table(createBuyStore(config.DATA_DIR).list().map(({ signedTransaction, ...job }) => ({ ...job, dueAt: job.createConfirmedAt !== null ? new Date((job.createConfirmedAt + job.delaySeconds) * 1000).toISOString() : null })));
+    return;
+  }
+  if (group === 'buys' && action === 'inspect' && args.length === 1) {
+    const job = createBuyStore(config.DATA_DIR).get(integer(args[0]));
+    if (!job) throw new Error('Buy job not found');
+    const { signedTransaction, ...details } = job;
+    console.log({ ...details, dueAt: job.createConfirmedAt !== null ? new Date((job.createConfirmedAt + job.delaySeconds) * 1000).toISOString() : null });
+    return;
+  }
   if (group === 'sells' && action === 'inspect' && args.length === 1) {
     const job = createSellStore(config.DATA_DIR).get(integer(args[0]));
     if (!job) throw new Error('Sell job not found');
@@ -68,6 +80,7 @@ async function main() {
   else if (group === 'wallet' && action === 'remove' && args.length === 1) store.remove(integer(args[0]));
   else if (group === 'wallet' && action === 'move' && args.length === 2) store.move(integer(args[0]), integer(args[1]));
   else if (group === 'wallet' && action === 'set-amount' && args.length === 2) store.setAmount(integer(args[0]), number(args[1]));
+  else if (group === 'wallet' && action === 'set-buy-delay' && args.length === 2) store.setBuyDelay(integer(args[0]), number(args[1]));
   else if (group === 'wallet' && action === 'set-sell' && args.length === 3) store.setSell(integer(args[0]), number(args[1]), number(args[2]));
   else if (group === 'mode' && action && args.length === 0) store.setMode(action);
   else if (group === 'tip' && action && args.length === 0) store.setTip(number(action));

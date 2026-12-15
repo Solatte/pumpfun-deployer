@@ -7,6 +7,7 @@ export type PumpDevClient = {
   createToken(payload: Record<string, unknown>): Promise<Required<PumpDevResponse>>;
   createBundle(payload: Record<string, unknown>): Promise<BundleResponse>;
   createSell(payload: Record<string, unknown>): Promise<Uint8Array>;
+  createTrade(payload: Record<string, unknown>): Promise<Uint8Array>;
 };
 
 export function createPumpDevClient(config: Config, fetchImpl: typeof fetch = fetch): PumpDevClient {
@@ -26,6 +27,11 @@ export function createPumpDevClient(config: Config, fetchImpl: typeof fetch = fe
       const result = await post('/api/create-bundle', payload);
       if (!result.mint || !result.mintSecretKey || !Array.isArray(result.transactions) || result.transactions.length < 2 || result.transactions.length > 5 || result.transactions.some(tx => !tx.transaction || !Array.isArray(tx.signers) || tx.error)) throw new Error('PumpDev bundle response is incomplete');
       return result as BundleResponse;
+    },
+    async createTrade(payload) {
+      const response = await fetchImpl(`${config.PUMPDEV_API_URL}/api/trade-local`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (!response.ok) throw new Error(`PumpDev trade build failed (${response.status})`);
+      return new Uint8Array(await response.arrayBuffer());
     },
     async createSell(payload) {
       const response = await fetchImpl(`${config.PUMPDEV_API_URL}/api/trade-local`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });

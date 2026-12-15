@@ -76,4 +76,28 @@ describe('durable auto-sells', () => {
       expect(store.list()[0].state).toBe('cancelled');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
+  it('rotates through multiple due jobs without starving an older wallet', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-test-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const keys = [Keypair.generate(), Keypair.generate()];
+      const mint = Keypair.generate().publicKey.toBase58();
+      for (const key of keys) wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 0, 100);
+      wallets.setSell(2, 0, 100);
+      const store = createSellStore(dir);
+      store.create('launch', mint, keys.map((key, index) => ({ walletPublicKey: key.publicKey.toBase58(), buySignature: `buy-${index}`, sellPercent: 100 })));
+      for (const job of store.list()) store.confirmedBuy(job.id, 1);
+      const createSell = vi.fn(async (payload: Record<string, unknown>) => {
+        const payer = new PublicKey(payload.publicKey as string);
+        return new VersionedTransaction(new TransactionMessage({ payerKey: payer, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: payer, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
+      });
+      const worker = createSellWorker(config, store, wallets, { createSell }, { getTransaction: vi.fn(async () => null), sendRawTransaction: vi.fn(async () => 'sig') } as unknown as Connection);
+      await worker.tick();
+      await worker.tick();
+      expect(createSell).toHaveBeenCalledTimes(2);
+      expect(store.list().map(job => job.state)).toEqual(['submitted', 'submitted']);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
 });

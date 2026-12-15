@@ -19,6 +19,8 @@ npm run config -- wallet add 0.1
 npm run config -- wallet add 0.2
 npm run config -- wallet list
 npm run config -- wallet set-amount 2 0.25
+npm run config -- wallet set-buy-delay 1 30
+npm run config -- wallet set-buy-delay 2 60
 npm run config -- wallet move 2 1
 npm run config -- wallet remove 2
 npm run config -- wallet set-sell 1 30 50
@@ -29,6 +31,15 @@ npm run config -- show
 ```
 
 Single mode uses wallet 1 through standard RPC; amount `0` creates without a buy. Bundle mode uses Jito with up to four wallets and requires at least two positive buy amounts. Any wallet set to `0` remains configured but skips its buy. Use `mode single` to switch back.
+
+`wallet set-buy-delay <position> <seconds>` sets a per-wallet delay from the token creation transaction's confirmed block time. In bundle mode, every positive-amount wallet with delay `0` buys in the same Jito bundle and slot as token creation, including wallet 1 when configured. Positive-delay wallets are queued as separate RPC transactions after the creation bundle confirms. If every buyer has a positive delay, creation uses standard RPC with no Jito bundle. In single mode, wallet 1 buys in the creation transaction when its delay is `0`, or separately when positive. The deploy response confirms the creation bundle or transaction; delayed buys may still be pending. `buyAmountSol: 0` means wallet 1 did not buy in that creation path, even if it has a queued delayed buy. Buy amounts and delays are captured when the deployment is submitted. Removing a wallet cancels its pending buy, but an already submitted signature is still inspected.
+
+Buy jobs survive restarts in SQLite. The worker stores each signed transaction before broadcasting it, checks its signature on-chain, and never builds another transaction while that signature remains unresolved. A confirmed buy creates that wallet's sell job. If the blockhash expires and RPC has no status for the signature, the job becomes `expired` for manual reconciliation; it is never bought again automatically. Buy and sell workers check one job per polling cycle and back off after RPC rate limits.
+
+```sh
+npm run config -- buys list
+npm run config -- buys inspect 1
+```
 
 The sell rule uses `<hold-seconds> <percent>` per wallet. The hold starts when that wallet's buy confirms on-chain; `0` seconds means sell immediately, and `0` percent disables auto-sell. Rules apply only to future deployments when jobs are created. Pending jobs use the wallet's latest settings, and removing a wallet cancels its pending sells. Existing Butler Blue V deployments are not scheduled retroactively. The server polls durable jobs from SQLite after startup, builds sell transactions via PumpDev `/api/trade-local`, signs locally, and submits through standard RPC. An uncertain sell signature remains pending for inspection and is never rebuilt automatically.
 

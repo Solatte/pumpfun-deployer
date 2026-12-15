@@ -42,46 +42,52 @@ export type SellRpc = Pick<Connection, 'getTransaction' | 'sendRawTransaction'>;
 
 export function createSellWorker(config: Config, store: SellStore, wallets: Pick<WalletStore, 'snapshot'>, pumpdev: Pick<PumpDevClient, 'createSell'>, rpc: SellRpc = new Connection(config.RPC_URL, config.CONFIRMATION)) {
   let running = false;
+  let cursor = 0;
+  let backoffUntil = 0;
   const tick = async () => {
-    if (running) return;
+    if (running || Date.now() < backoffUntil) return;
     running = true;
     try {
       store.recoverBuilding();
-      for (const job of store.active()) {
+      const jobs = store.active().sort((a, b) => a.id - b.id);
+      const job = jobs.find(item => item.id > cursor) ?? jobs[0];
+      if (job) for (const current of [job]) {
+        cursor = current.id;
         try {
-          if (job.state === 'submitted') {
-            const tx = await rpc.getTransaction(job.sellSignature!, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
-            if (tx?.meta?.err === null) store.finish(job.id, 'confirmed');
-            else if (tx?.meta?.err) store.finish(job.id, 'failed', 'Sell transaction failed on chain');
+          if (current.state === 'submitted') {
+            const tx = await rpc.getTransaction(current.sellSignature!, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+            if (tx?.meta?.err === null) store.finish(current.id, 'confirmed');
+            else if (tx?.meta?.err) store.finish(current.id, 'failed', 'Sell transaction failed on chain');
             continue;
           }
-          const wallet = wallets.snapshot().wallets.find(item => item.publicKey === job.walletPublicKey);
-          if (!wallet) { store.finish(job.id, 'cancelled', 'Wallet removed'); continue; }
-          if (job.state === 'awaiting_buy') {
-            const buy = await rpc.getTransaction(job.buySignature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
-            if (buy?.meta?.err) store.finish(job.id, 'cancelled', 'Buy failed on chain');
-            else if (buy?.meta?.err === null) store.confirmedBuy(job.id, buy.blockTime ?? Math.floor(Date.now() / 1000));
+          const wallet = wallets.snapshot().wallets.find(item => item.publicKey === current.walletPublicKey);
+          if (!wallet) { store.finish(current.id, 'cancelled', 'Wallet removed'); continue; }
+          if (current.state === 'awaiting_buy') {
+            const buy = await rpc.getTransaction(current.buySignature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+            if (buy?.meta?.err) store.finish(current.id, 'cancelled', 'Buy failed on chain');
+            else if (buy?.meta?.err === null) store.confirmedBuy(current.id, buy.blockTime ?? Math.floor(Date.now() / 1000));
             continue;
           }
-          if (job.state !== 'scheduled' || wallet.sellPercent === 0 || job.buyConfirmedAt === null || Date.now() < job.buyConfirmedAt * 1000 + wallet.sellHoldSeconds * 1000 || Date.now() < job.nextAttemptAt || !store.claim(job.id)) continue;
+          if (current.state !== 'scheduled' || wallet.sellPercent === 0 || current.buyConfirmedAt === null || Date.now() < current.buyConfirmedAt * 1000 + wallet.sellHoldSeconds * 1000 || Date.now() < current.nextAttemptAt || !store.claim(current.id)) continue;
           try {
-            const bytes = await pumpdev.createSell({ publicKey: wallet.publicKey, action: 'sell', mint: job.mint, amount: `${wallet.sellPercent}%`, denominatedInSol: 'false', slippage: config.SLIPPAGE, priorityFee: config.PRIORITY_FEE });
+            const bytes = await pumpdev.createSell({ publicKey: wallet.publicKey, action: 'sell', mint: current.mint, amount: `${wallet.sellPercent}%`, denominatedInSol: 'false', slippage: config.SLIPPAGE, priorityFee: config.PRIORITY_FEE });
             const tx = VersionedTransaction.deserialize(bytes);
             const required = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures).map(key => key.toBase58());
-            if (required.length !== 1 || required[0] !== wallet.publicKey || !tx.message.staticAccountKeys.some(key => key.toBase58() === job.mint)) throw new Error('Sell transaction does not match wallet and mint');
+            if (required.length !== 1 || required[0] !== wallet.publicKey || !tx.message.staticAccountKeys.some(key => key.toBase58() === current.mint)) throw new Error('Sell transaction does not match wallet and mint');
             tx.sign([wallet.keypair]);
             const signature = bs58.encode(tx.signatures[0]);
-            if (!store.submitted(job.id, signature)) continue;
+            if (!store.submitted(current.id, signature)) continue;
             await rpc.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 3 });
           } catch (error) {
-            if (store.get(job.id)?.state === 'building') store.retry(job.id, Date.now() + 5000, error instanceof Error ? error.message : 'Sell build failed');
+            if (store.get(current.id)?.state === 'building') store.retry(current.id, Date.now() + 5000, error instanceof Error ? error.message : 'Sell build failed');
           }
         } catch (error) {
           // Leave the durable job for the next poll if RPC is temporarily unavailable.
-          console.error('Auto-sell check failed', job.id, error instanceof Error ? error.message : 'Unknown error');
+          if (error instanceof Error && error.message.includes('429')) backoffUntil = Date.now() + 30000;
+          console.error('Auto-sell check failed', current.id, error instanceof Error ? error.message : 'Unknown error');
         }
       }
     } finally { running = false; }
   };
-  return { tick, start() { store.recoverBuilding(); void tick(); const timer = setInterval(() => { void tick(); }, 1000); return () => clearInterval(timer); } };
+  return { tick, start() { store.recoverBuilding(); void tick(); const timer = setInterval(() => { void tick(); }, 3000); return () => clearInterval(timer); } };
 }
