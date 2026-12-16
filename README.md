@@ -25,6 +25,7 @@ npm run config -- wallet move 2 1
 npm run config -- wallet remove 2
 npm run config -- wallet set-sell 1 30 50
 npm run config -- wallet set-sell 2 0 100
+npm run config -- wallet set-sell 1 30 50 90 4
 npm run config -- mode bundle
 npm run config -- tip 0.03
 npm run config -- show
@@ -41,7 +42,7 @@ npm run config -- buys list
 npm run config -- buys inspect 1
 ```
 
-The sell rule uses `<hold-seconds> <percent>` per wallet. The hold starts when that wallet's buy confirms on-chain; `0` seconds means sell immediately, and `0` percent disables auto-sell. Rules apply only to future deployments when jobs are created. Pending jobs use the wallet's latest settings, and removing a wallet cancels its pending sells. Existing Butler Blue V deployments are not scheduled retroactively. The server polls durable jobs from SQLite after startup, builds sell transactions via PumpDev `/api/trade-local`, signs locally, and submits through standard RPC. An uncertain sell signature remains pending for inspection and is never rebuilt automatically.
+The sell rule uses `<hold-seconds> <percent> [<duration-seconds> <count>]` per wallet. The hold starts when that wallet's buy confirms on-chain; `0` seconds means start as soon as the buy confirms, and `0` percent disables auto-sell. Without duration and count, the rule makes one sale. For example, `wallet set-sell 1 30 50 90 4` starts after 30 seconds, then sells four equal portions of **50% of the token balance captured before the first sale** at 0, 30, 60, and 90 seconds. Count must be 1–100. A single sale uses duration 0; multiple sales need at least one second between them. Each sale must confirm before the next begins, so network delays can shift later sales beyond their planned times. The balance and schedule are fixed when the first sale starts. Settings changed before that first sale affect the pending job; setting the wallet's sell percentage to 0 pauses later steps. Removing a wallet cancels its pending sells. The server stores each signed sale and its signature in SQLite before broadcast, inspects uncertain signatures on restart, and never builds the next sale until the prior one confirms.
 
 ```sh
 npm run config -- sells list
