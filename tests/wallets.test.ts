@@ -5,9 +5,30 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createWalletStore } from '../src/wallets.js';
+import { createSellStore, SELL_JOBS_SCHEMA } from '../src/sells.js';
+import Database from 'better-sqlite3';
 import { testConfig } from './test-helpers.js';
 
 describe('wallet configuration', () => {
+  it('disables legacy rules and cancels unsent jobs on migration', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-wallet-upgrade-'));
+    try {
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.exec("CREATE TABLE wallets (position INTEGER PRIMARY KEY, public_key TEXT NOT NULL UNIQUE, secret BLOB NOT NULL, amount_sol REAL NOT NULL, sell_hold_seconds INTEGER NOT NULL, sell_percent REAL NOT NULL)");
+      db.prepare("INSERT INTO wallets VALUES (1, 'wallet', ?, 0.1, 30, 100)").run(Buffer.from('encrypted'));
+      db.exec(SELL_JOBS_SCHEMA);
+      db.prepare("INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature, state) VALUES ('old', 'mint', 'wallet', 'buy', 'awaiting_buy')").run();
+      db.prepare("INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature, state, sell_signature) VALUES ('sent', 'mint', 'wallet', 'buy2', 'submitted', 'signature')").run();
+      db.close();
+      const wallets = createWalletStore(testConfig({ DATA_DIR: dir }));
+      expect(wallets.list()[0]).toMatchObject({ sellEnabled: false });
+      const sells = createSellStore(dir);
+      expect(sells.list().map(job => job.state)).toEqual(['submitted', 'cancelled']);
+      expect(sells.list()[0].cancelAfterConfirmation).toBe(1);
+      sells.confirmStep(sells.list()[0].id);
+      expect(sells.list()[0].state).toBe('cancelled');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('starts empty, encrypts keys, and maintains wallet order', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-wallet-test-'));
     try {
@@ -20,17 +41,18 @@ describe('wallet configuration', () => {
       expect(() => store.add(bs58.encode(keys[0].secretKey), 1)).toThrow();
       store.move(2, 1);
       expect(store.snapshot().wallets[0].publicKey).toBe(keys[1].publicKey.toBase58());
-      store.setSell(1, 15, 50, 90, 4);
-      expect(store.list()[0]).toMatchObject({ sellHoldSeconds: 15, sellPercent: 50, sellDurationSeconds: 90, sellCount: 4 });
+      store.setSell(1, 60, 4);
+      expect(store.list()[0]).toMatchObject({ sellDurationSeconds: 60, sellCount: 4, sellEnabled: true });
       store.setBuyDelay(1, 30);
       expect(store.snapshot().wallets[0].buyDelaySeconds).toBe(30);
       expect(() => store.setBuyDelay(1, -1)).toThrow();
       expect(() => store.setBuyDelay(1, 1.5)).toThrow();
-      expect(() => store.setSell(1, -1, 50)).toThrow();
-      expect(() => store.setSell(1, 1, 101)).toThrow();
-      expect(() => store.setSell(1, 1, 50, 1, 4)).toThrow();
-      expect(() => store.setSell(1, 1, 50, 30, 0)).toThrow();
-      expect(() => store.setSell(1, 1, 50, 30, 101)).toThrow();
+      expect(() => store.setSell(1, -1, 4)).toThrow();
+      expect(() => store.setSell(1, 1, 4)).toThrow();
+      expect(() => store.setSell(1, 60, 2)).toThrow();
+      expect(() => store.setSell(1, 60, 101)).toThrow();
+      store.clearSell(1);
+      expect(store.list()[0]).toMatchObject({ sellEnabled: false });
       store.setAmount(2, 0);
       expect(store.snapshot().wallets[1].amountSol).toBe(0);
       store.remove(4);

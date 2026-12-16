@@ -23,9 +23,8 @@ npm run config -- wallet set-buy-delay 1 30
 npm run config -- wallet set-buy-delay 2 60
 npm run config -- wallet move 2 1
 npm run config -- wallet remove 2
-npm run config -- wallet set-sell 1 30 50
-npm run config -- wallet set-sell 2 0 100
-npm run config -- wallet set-sell 1 30 50 90 4
+npm run config -- wallet set-sell 1 60 4
+npm run config -- wallet clear-sell 1
 npm run config -- mode bundle
 npm run config -- tip 0.03
 npm run config -- show
@@ -42,7 +41,7 @@ npm run config -- buys list
 npm run config -- buys inspect 1
 ```
 
-The sell rule uses `<hold-seconds> <percent> [<duration-seconds> <count>]` per wallet. The hold starts when that wallet's buy confirms on-chain; `0` seconds means start as soon as the buy confirms, and `0` percent disables auto-sell. Without duration and count, the rule makes one sale. For example, `wallet set-sell 1 30 50 90 4` starts after 30 seconds, then sells four equal portions of **50% of the token balance captured before the first sale** at 0, 30, 60, and 90 seconds. Count must be 1–100. A single sale uses duration 0; multiple sales need at least one second between them. Each sale must confirm before the next begins, so network delays can shift later sales beyond their planned times. The balance and schedule are fixed when the first sale starts. Settings changed before that first sale affect the pending job; setting the wallet's sell percentage to 0 pauses later steps. Removing a wallet cancels its pending sells. The server stores each signed sale and its signature in SQLite before broadcast, inspects uncertain signatures on restart, and never builds the next sale until the prior one confirms.
+Use `wallet set-sell <position> <total-duration-seconds> <count>` to enable automatic selling, or `wallet clear-sell <position>` to stop unsent sales. Existing rules are disabled when this version first opens the database; configure them again explicitly. A count of 3–100 and duration of at least one second per sale are required. For `wallet set-sell 1 60 4`, the four sales target 15, 30, 45, and 60 seconds after the buy confirms. The first sells 30% of the token balance captured before selling begins. The remaining 70% is divided equally among the other sales, with raw-token rounding settled in the last sale. Each sale confirms before the next is sent; a delayed confirmation can make later sales catch up immediately. Once started, the amounts and times are fixed. After the scheduled sales confirm, the service checks the balance and, if positive, sends one additional 100% cleanup sale. If cleanup is uncertain or tokens remain, the job waits for inspection. SQLite stores every signed sale before broadcasting and resumes signature checks after restart.
 
 ```sh
 npm run config -- sells list

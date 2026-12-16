@@ -24,10 +24,10 @@ describe('durable delayed buys', () => {
       wallets.add(bs58.encode(second.secretKey), 0.2);
       wallets.setBuyDelay(1, 0);
       wallets.setBuyDelay(2, 3600);
-      wallets.setSell(1, 0, 50);
+      wallets.setSell(1, 5, 5);
       const idempotency = createIdempotencyStore(dir);
       idempotency.reserveSubmission({ key: 'launch', requestHash: 'hash', mint, signatures: ['create-sig'], metadataUri: 'uri', buyAmountSol: 0 }, [], [
-        { walletPublicKey: first.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 0, sellPercent: 50 },
+        { walletPublicKey: first.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 0, sellPercent: 100 },
         { walletPublicKey: second.publicKey.toBase58(), amountSol: 0.2, delaySeconds: 3600, sellPercent: 0 }
       ]);
       const store = createBuyStore(dir);

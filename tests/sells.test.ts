@@ -5,24 +5,130 @@ import path from 'node:path';
 import { Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction, type Connection } from '@solana/web3.js';
 import bs58 from 'bs58';
 import Database from 'better-sqlite3';
-import { createSellStore, createSellWorker } from '../src/sells.js';
+import { createSellStore, createSellWorker, SELL_JOBS_SCHEMA } from '../src/sells.js';
 import { createWalletStore } from '../src/wallets.js';
 import { testConfig } from './test-helpers.js';
 
 describe('durable auto-sells', () => {
+  it('clears remaining sales while retaining an already submitted signature', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-clear-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', Keypair.generate().publicKey.toBase58(), [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      store.confirmedBuy(id, 1);
+      expect(store.claim(id, { count: 3, durationSeconds: 3, percent: 100, firstDueAt: 2, targetAmountRaw: '1000000', tokenDecimals: 6 })).toBe(true);
+      expect(store.submitted(id, 'signature', '0.3')).toBe(true);
+      wallets.clearSell(1);
+      expect(store.get(id)).toMatchObject({ state: 'submitted', cancelAfterConfirmation: 1 });
+      store.confirmStep(id);
+      expect(store.get(id)).toMatchObject({ state: 'cancelled', completedCount: 1 });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('retains an on-chain cleanup failure for review', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-failed-cleanup-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const store = createSellStore(dir);
+      store.create('launch', Keypair.generate().publicKey.toBase58(), [{ walletPublicKey: 'wallet', buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.prepare("UPDATE sell_jobs SET state = 'submitted', planned_count = 3, completed_count = 3, cleanup_attempted = 1, sell_signature = 'cleanup-sig' WHERE id = ?").run(id);
+      db.close();
+      const createSell = vi.fn();
+      const worker = createSellWorker(config, store, { snapshot: () => ({ mode: 'single', jitoTipSol: 0.03, wallets: [] }) }, { createSell }, { getTransaction: vi.fn(async () => ({ meta: { err: { InstructionError: [0, 'Custom'] } } })) } as unknown as Connection);
+      await worker.tick();
+      expect(store.get(id)?.state).toBe('needs_review');
+      await worker.tick();
+      expect(createSell).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('sweeps a positive residual once and confirms zero balance after a restart', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-cleanup-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      store.confirmedBuy(id, 1);
+      const amounts: unknown[] = [];
+      const createSell = vi.fn(async (payload: Record<string, unknown>) => {
+        amounts.push(payload.amount);
+        return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
+      });
+      let reads = 0;
+      const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: ['1000000', '10', '0'][reads++] ?? '0', decimals: 6 } } } } } }] }));
+      let cleanupConfirmed = false;
+      const getTransaction = vi.fn(async () => amounts.length === 4 && !cleanupConfirmed ? null : { meta: { err: null } });
+      const sendRawTransaction = vi.fn(async () => { if (amounts.length === 4) throw new Error('RPC timeout'); return 'sent'; });
+      const rpc = { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction } as unknown as Connection;
+      let worker = createSellWorker(config, store, wallets, { createSell }, rpc);
+      for (let step = 0; step < 3; step++) { await worker.tick(); await worker.tick(); }
+      expect(store.get(id)).toMatchObject({ state: 'checking_balance', completedCount: 3 });
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'submitted', cleanupAttempted: 1 });
+      expect(amounts).toEqual(['0.3', '0.35', '0.35', '100%']);
+      worker = createSellWorker(config, createSellStore(dir), wallets, { createSell }, rpc);
+      await worker.tick();
+      expect(store.get(id)?.state).toBe('submitted');
+      expect(createSell).toHaveBeenCalledTimes(4);
+      cleanupConfirmed = true;
+      await worker.tick();
+      expect(store.get(id)?.state).toBe('verifying_balance');
+      await worker.tick();
+      expect(store.get(id)?.state).toBe('confirmed');
+      expect(store.steps(id).map(step => step.state)).toEqual(['confirmed', 'confirmed', 'confirmed', 'confirmed']);
+      expect(createSell).toHaveBeenCalledTimes(4);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('keeps a residual after cleanup for inspection without another trade', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-residual-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.prepare("UPDATE sell_jobs SET state = 'checking_balance', planned_count = 3, completed_count = 3, target_amount_raw = '1000000', token_decimals = 6 WHERE id = ?").run(id);
+      db.close();
+      const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '10', decimals: 6 } } } } } }] }));
+      const createSell = vi.fn(async () => new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize());
+      const worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => ({ meta: { err: null } })), sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
+      await worker.tick();
+      await worker.tick();
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'needs_review', cleanupAttempted: 1 });
+      await worker.tick();
+      expect(createSell).toHaveBeenCalledOnce();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('finishes a submitted sale from the previous schema without scheduling another', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-upgrade-'));
     try {
-      const store = createSellStore(dir);
-      store.create('legacy', 'mint', [{ walletPublicKey: 'wallet', buySignature: 'buy', sellPercent: 50 }]);
-      const id = store.list()[0].id;
       const db = new Database(path.join(dir, 'deployer.sqlite'));
-      db.prepare("UPDATE sell_jobs SET state = 'submitted', sell_signature = 'old-signature' WHERE id = ?").run(id);
+      db.exec(SELL_JOBS_SCHEMA);
+      const id = Number(db.prepare("INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature, state, sell_signature) VALUES ('legacy', 'mint', 'wallet', 'buy', 'submitted', 'old-signature')").run().lastInsertRowid);
       db.close();
       const upgraded = createSellStore(dir);
       expect(upgraded.get(id)?.plannedCount).toBe(1);
       upgraded.confirmStep(id);
-      expect(upgraded.get(id)).toMatchObject({ state: 'confirmed', completedCount: 1 });
+      expect(upgraded.get(id)).toMatchObject({ state: 'cancelled', completedCount: 1 });
       expect(upgraded.active()).toHaveLength(0);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
@@ -37,7 +143,7 @@ describe('durable auto-sells', () => {
       const key = Keypair.generate();
       const mint = Keypair.generate().publicKey.toBase58();
       wallets.add(bs58.encode(key.secretKey), 0.1);
-      wallets.setSell(1, 30, 50, 90, 4);
+      wallets.setSell(1, 120, 4);
       const store = createSellStore(dir);
       store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 50 }]);
       const id = store.list()[0].id;
@@ -46,7 +152,8 @@ describe('durable auto-sells', () => {
         expect(payload).toMatchObject({ action: 'sell', denominatedInSol: 'false' });
         return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
-      const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '1000000002', decimals: 6 } } } } } }] }));
+      let tokenBalance = '1000000002';
+      const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: tokenBalance, decimals: 6 } } } } } }] }));
       let confirmed = false;
       const getTransaction = vi.fn(async () => confirmed ? { meta: { err: null } } : null);
       let sends = 0;
@@ -54,7 +161,7 @@ describe('durable auto-sells', () => {
       const rpc = { getTransaction, getParsedTokenAccountsByOwner, sendRawTransaction } as unknown as Connection;
       let worker = createSellWorker(config, store, wallets, { createSell }, rpc);
       await worker.tick();
-      expect(store.get(id)).toMatchObject({ state: 'submitted', plannedCount: 4, targetAmountRaw: '500000001' });
+      expect(store.get(id)).toMatchObject({ state: 'submitted', plannedCount: 4, targetAmountRaw: '1000000002' });
       expect(store.steps(id)).toHaveLength(1);
       worker = createSellWorker(config, createSellStore(dir), wallets, { createSell }, rpc);
       await worker.tick();
@@ -63,21 +170,24 @@ describe('durable auto-sells', () => {
       confirmed = true;
       await worker.tick();
       expect(store.get(id)).toMatchObject({ state: 'scheduled', completedCount: 1 });
+      wallets.setSell(1, 300, 3);
       await worker.tick();
       expect(createSell).toHaveBeenCalledTimes(1);
       vi.setSystemTime(new Date(start.getTime() + 30_000));
       await worker.tick();
       await worker.tick();
-      vi.setSystemTime(new Date(start.getTime() + 60_000));
-      await worker.tick();
-      await worker.tick();
       vi.setSystemTime(new Date(start.getTime() + 90_000));
       await worker.tick();
       await worker.tick();
-      expect(store.get(id)).toMatchObject({ state: 'confirmed', completedCount: 4 });
+      await worker.tick();
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'checking_balance', completedCount: 4, plannedCount: 4, plannedDurationSeconds: 120 });
       expect(store.steps(id).map(step => step.state)).toEqual(['confirmed', 'confirmed', 'confirmed', 'confirmed']);
-      expect(store.steps(id).map(step => step.amount)).toEqual(['125.000001', '125', '125', '125']);
-      expect(getParsedTokenAccountsByOwner).toHaveBeenCalledOnce();
+      expect(store.steps(id).map(step => step.amount)).toEqual(['300', '233.333334', '233.333334', '233.333334']);
+      tokenBalance = '0';
+      await worker.tick();
+      expect(store.get(id)?.state).toBe('confirmed');
+      expect(getParsedTokenAccountsByOwner).toHaveBeenCalledTimes(2);
       expect(sendRawTransaction).toHaveBeenCalledTimes(4);
     } finally { vi.useRealTimers(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
@@ -102,33 +212,31 @@ describe('durable auto-sells', () => {
       const key = Keypair.generate();
       const mint = Keypair.generate().publicKey.toBase58();
       wallets.add(bs58.encode(key.secretKey), 0.1);
-      wallets.setSell(1, 0, 50);
+      wallets.setSell(1, 3600, 3);
       const store = createSellStore(dir);
       store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy-sig', sellPercent: 50 }]);
       store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy-sig', sellPercent: 50 }]);
       expect(store.list()).toHaveLength(1);
       const recoveredStore = createSellStore(dir);
       const sellTx = new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message());
-      const createSell = vi.fn(async (payload: Record<string, unknown>) => { expect(payload).toMatchObject({ action: 'sell', amount: '0.75', denominatedInSol: 'false', mint }); return sellTx.serialize(); });
+      const createSell = vi.fn(async (payload: Record<string, unknown>) => { expect(payload).toMatchObject({ action: 'sell', amount: '0.3', denominatedInSol: 'false', mint }); return sellTx.serialize(); });
       const getTransaction = vi.fn(async (signature: string) => signature === 'buy-sig' ? { meta: { err: null }, blockTime: Math.floor(Date.now() / 1000) - 60 } : { meta: { err: null } });
       const sendRawTransaction = vi.fn(async () => 'sell-sig');
       const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '1000000', decimals: 6 } } } } } }] }));
       const worker = createSellWorker(config, recoveredStore, wallets, { createSell }, { getTransaction, sendRawTransaction, getParsedTokenAccountsByOwner } as unknown as Connection);
       await worker.tick();
       expect(store.list()[0].state).toBe('scheduled');
-      wallets.setSell(1, 0, 0);
       await worker.tick();
       expect(createSell).not.toHaveBeenCalled();
-      wallets.setSell(1, 3600, 75);
-      await worker.tick();
-      expect(createSell).not.toHaveBeenCalled();
-      wallets.setSell(1, 0, 75);
+      wallets.setSell(1, 3, 3);
       await worker.tick();
       expect(store.list()[0]).toMatchObject({ state: 'submitted', sellSignature: expect.any(String) });
       expect(sendRawTransaction).toHaveBeenCalledOnce();
       await worker.tick();
-      expect(store.list()[0].state).toBe('confirmed');
+      expect(store.list()[0].state).toBe('scheduled');
       expect(createSell).toHaveBeenCalledOnce();
+      wallets.clearSell(1);
+      expect(store.list()[0].state).toBe('cancelled');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -141,7 +249,7 @@ describe('durable auto-sells', () => {
       const second = Keypair.generate();
       wallets.add(bs58.encode(first.secretKey), 0.1);
       wallets.add(bs58.encode(second.secretKey), 0.1);
-      wallets.setSell(2, 0, 50);
+      wallets.setSell(2, 3, 3);
       const store = createSellStore(dir);
       store.create('launch', 'mint', [{ walletPublicKey: first.publicKey.toBase58(), buySignature: 'a', sellPercent: 0 }, { walletPublicKey: second.publicKey.toBase58(), buySignature: 'b', sellPercent: 50 }]);
       expect(store.list()).toHaveLength(1);
@@ -157,8 +265,8 @@ describe('durable auto-sells', () => {
       const keys = [Keypair.generate(), Keypair.generate()];
       const mint = Keypair.generate().publicKey.toBase58();
       for (const key of keys) wallets.add(bs58.encode(key.secretKey), 0.1);
-      wallets.setSell(1, 0, 100);
-      wallets.setSell(2, 0, 100);
+      wallets.setSell(1, 3, 3);
+      wallets.setSell(2, 3, 3);
       const store = createSellStore(dir);
       store.create('launch', mint, keys.map((key, index) => ({ walletPublicKey: key.publicKey.toBase58(), buySignature: `buy-${index}`, sellPercent: 100 })));
       for (const job of store.list()) store.confirmedBuy(job.id, 1);
