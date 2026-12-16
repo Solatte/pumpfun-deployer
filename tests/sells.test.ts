@@ -10,6 +10,69 @@ import { createWalletStore } from '../src/wallets.js';
 import { testConfig } from './test-helpers.js';
 
 describe('durable auto-sells', () => {
+  it('finishes a queued liquidation without trading when its tracked mint has zero balance', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-clear-empty-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      expect(wallets.clearSell(1)).toEqual([mint]);
+      const createSell = vi.fn();
+      const worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [] })) } as unknown as Connection);
+      await worker.tick();
+      expect(store.list().find(job => job.isLiquidation)?.state).toBe('confirmed');
+      expect(createSell).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('queues one liquidation, waits for an existing signature, and sells the remaining tracked mint', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-clear-liquidate-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const oldId = store.list()[0].id;
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.prepare("UPDATE sell_jobs SET state = 'submitted', planned_count = 3, sell_signature = 'old-sig' WHERE id = ?").run(oldId);
+      db.close();
+      expect(wallets.clearSell(1)).toEqual([mint]);
+      const liquidation = store.list().find(job => job.isLiquidation)!;
+      expect(store.get(oldId)).toMatchObject({ state: 'submitted', cancelAfterConfirmation: 1 });
+      let oldConfirmed = false;
+      let balanceReads = 0;
+      const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: balanceReads++ === 0 ? '1000000' : '0', decimals: 6 } } } } } }] }));
+      const getTransaction = vi.fn(async (signature: string) => signature === 'old-sig' && !oldConfirmed ? null : { meta: { err: null } });
+      const createSell = vi.fn(async (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({ mint, action: 'sell', amount: '100%' });
+        return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
+      });
+      let worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
+      await worker.tick();
+      await worker.tick();
+      expect(createSell).not.toHaveBeenCalled();
+      oldConfirmed = true;
+      await worker.tick();
+      expect(store.get(oldId)?.state).toBe('cancelled');
+      worker = createSellWorker(config, createSellStore(dir), wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
+      await worker.tick();
+      expect(store.get(liquidation.id)).toMatchObject({ state: 'submitted', isLiquidation: 1 });
+      expect(wallets.clearSell(1)).toEqual([]);
+      await worker.tick();
+      await worker.tick();
+      expect(store.get(liquidation.id)?.state).toBe('confirmed');
+      expect(store.steps(liquidation.id).map(step => step.amount)).toEqual(['100%']);
+      expect(createSell).toHaveBeenCalledOnce();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('clears remaining sales while retaining an already submitted signature', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-clear-'));
     try {
@@ -235,8 +298,9 @@ describe('durable auto-sells', () => {
       await worker.tick();
       expect(store.list()[0].state).toBe('scheduled');
       expect(createSell).toHaveBeenCalledOnce();
-      wallets.clearSell(1);
-      expect(store.list()[0].state).toBe('cancelled');
+      expect(wallets.clearSell(1)).toEqual([mint]);
+      expect(store.get(store.list().find(job => !job.isLiquidation)!.id)?.state).toBe('cancelled');
+      expect(store.list().find(job => job.isLiquidation)?.state).toBe('liquidation_check');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 

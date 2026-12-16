@@ -85,7 +85,7 @@ async function main() {
   else if (group === 'wallet' && action === 'set-amount' && args.length === 2) store.setAmount(integer(args[0]), number(args[1]));
   else if (group === 'wallet' && action === 'set-buy-delay' && args.length === 2) store.setBuyDelay(integer(args[0]), number(args[1]));
   else if (group === 'wallet' && action === 'set-sell' && args.length === 3) store.setSell(integer(args[0]), number(args[1]), integer(args[2]));
-  else if (group === 'wallet' && action === 'clear-sell' && args.length === 1) store.clearSell(integer(args[0]));
+  else if (group === 'wallet' && action === 'clear-sell' && args.length === 1) console.log({ queuedLiquidationMints: store.clearSell(integer(args[0])) });
   else if (group === 'mode' && action && args.length === 0) store.setMode(action);
   else if (group === 'tip' && action && args.length === 0) store.setTip(number(action));
   else if (group === 'show' && !action) console.log({ ...store.settings(), wallets: store.list() });

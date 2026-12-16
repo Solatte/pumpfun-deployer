@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Keypair } from '@solana/web3.js';
 import bs58 from 'bs58';
 import type { Config } from './config.js';
+import { createSellStore } from './sells.js';
 
 export type LaunchWallet = { publicKey: string; keypair: Keypair; amountSol: number; buyDelaySeconds: number; sellHoldSeconds: number; sellPercent: number; sellDurationSeconds: number; sellCount: number; sellEnabled: boolean };
 export type LaunchSettings = { mode: 'single' | 'bundle'; jitoTipSol: number; wallets: LaunchWallet[] };
@@ -118,12 +119,24 @@ export function createWalletStore(config: Config) {
     },
     clearSell(position: number) {
       if (!Number.isInteger(position)) throw new Error('Invalid wallet position');
-      db.transaction(() => {
-        if (db.prepare('UPDATE wallets SET sell_enabled = 0, sell_percent = 0, sell_hold_seconds = 0, sell_count = 1 WHERE position = ?').run(position).changes !== 1) throw new Error('Invalid wallet position');
-        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sell_jobs'").get()) {
-          db.prepare("UPDATE sell_jobs SET state = 'cancelled', error = 'Sell rule cleared' WHERE wallet_public_key = (SELECT public_key FROM wallets WHERE position = ?) AND state IN ('awaiting_buy', 'scheduled', 'building', 'checking_balance', 'cleanup_building')").run(position);
-          if ((db.pragma('table_info(sell_jobs)') as { name: string }[]).some(column => column.name === 'cancel_after_confirmation')) db.prepare("UPDATE sell_jobs SET cancel_after_confirmation = 1 WHERE wallet_public_key = (SELECT public_key FROM wallets WHERE position = ?) AND state = 'submitted'").run(position);
+      createSellStore(config.DATA_DIR);
+      return db.transaction(() => {
+        const wallet = db.prepare('SELECT public_key AS publicKey FROM wallets WHERE position = ?').get(position) as { publicKey: string } | undefined;
+        if (!wallet) throw new Error('Invalid wallet position');
+        const hasJobs = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sell_jobs'").get();
+        const mints = hasJobs ? db.prepare("SELECT DISTINCT mint FROM sell_jobs WHERE wallet_public_key = ? AND state IN ('awaiting_buy', 'scheduled', 'building', 'submitted', 'checking_balance', 'cleanup_building', 'verifying_balance')").all(wallet.publicKey) as { mint: string }[] : [];
+        db.prepare('UPDATE wallets SET sell_enabled = 0, sell_percent = 0, sell_hold_seconds = 0, sell_count = 1 WHERE position = ?').run(position);
+        if (!hasJobs) return [] as string[];
+        db.prepare("UPDATE sell_jobs SET state = 'cancelled', error = 'Sell rule cleared' WHERE wallet_public_key = ? AND is_liquidation = 0 AND state IN ('awaiting_buy', 'scheduled', 'building', 'checking_balance', 'cleanup_building')").run(wallet.publicKey);
+        db.prepare("UPDATE sell_jobs SET cancel_after_confirmation = 1 WHERE wallet_public_key = ? AND is_liquidation = 0 AND state = 'submitted'").run(wallet.publicKey);
+        const queued: string[] = [];
+        for (const { mint } of mints) {
+          const existing = db.prepare("SELECT 1 FROM sell_jobs WHERE wallet_public_key = ? AND mint = ? AND is_liquidation = 1 AND state IN ('liquidation_check', 'cleanup_building', 'submitted', 'verifying_balance')").get(wallet.publicKey, mint);
+          if (existing) continue;
+          db.prepare("INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature, state, planned_count, completed_count, cleanup_attempted, is_liquidation) VALUES (?, ?, ?, '', 'liquidation_check', 0, 0, 0, 1)").run(`clear-sell-${randomUUID()}`, mint, wallet.publicKey);
+          queued.push(mint);
         }
+        return queued;
       })();
     },
     setMode(mode: string) {

@@ -7,7 +7,7 @@ import type { Config } from './config.js';
 import type { LaunchWallet, WalletStore } from './wallets.js';
 import type { PumpDevClient } from './pumpdev.js';
 
-export type SellJob = { id: number; idempotencyKey: string; mint: string; walletPublicKey: string; buySignature: string; buyConfirmedAt: number | null; state: string; sellSignature: string | null; nextAttemptAt: number; error: string | null; completedCount: number; plannedCount: number | null; plannedDurationSeconds: number | null; plannedPercent: number | null; firstDueAt: number | null; targetAmountRaw: string | null; tokenDecimals: number | null; cleanupAttempted: 0 | 1; cancelAfterConfirmation: 0 | 1 };
+export type SellJob = { id: number; idempotencyKey: string; mint: string; walletPublicKey: string; buySignature: string; buyConfirmedAt: number | null; state: string; sellSignature: string | null; nextAttemptAt: number; error: string | null; completedCount: number; plannedCount: number | null; plannedDurationSeconds: number | null; plannedPercent: number | null; firstDueAt: number | null; targetAmountRaw: string | null; tokenDecimals: number | null; cleanupAttempted: 0 | 1; cancelAfterConfirmation: 0 | 1; isLiquidation: 0 | 1 };
 export type SellIntent = { walletPublicKey: string; buySignature: string; sellPercent: number };
 export type SellStep = { stepIndex: number; amount: string; signature: string; state: string };
 export const SELL_JOBS_SCHEMA = "CREATE TABLE IF NOT EXISTS sell_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL, mint TEXT NOT NULL, wallet_public_key TEXT NOT NULL, buy_signature TEXT NOT NULL, buy_confirmed_at INTEGER, state TEXT NOT NULL DEFAULT 'awaiting_buy', sell_signature TEXT, next_attempt_at INTEGER NOT NULL DEFAULT 0, claimed_at INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(idempotency_key, wallet_public_key))";
@@ -42,12 +42,12 @@ export function createSellStore(dataDir: string) {
   db.pragma('journal_mode = WAL');
   db.exec(SELL_JOBS_SCHEMA);
   const columns = db.pragma('table_info(sell_jobs)') as { name: string }[];
-  for (const [name, type] of [['claimed_at', 'INTEGER NOT NULL DEFAULT 0'], ['completed_count', 'INTEGER NOT NULL DEFAULT 0'], ['planned_count', 'INTEGER'], ['planned_duration_seconds', 'INTEGER'], ['planned_percent', 'REAL'], ['first_due_at', 'REAL'], ['target_amount_raw', 'TEXT'], ['token_decimals', 'INTEGER'], ['cleanup_attempted', 'INTEGER NOT NULL DEFAULT 0'], ['cancel_after_confirmation', 'INTEGER NOT NULL DEFAULT 0']]) if (!columns.some(column => column.name === name)) db.exec(`ALTER TABLE sell_jobs ADD COLUMN ${name} ${type}`);
+  for (const [name, type] of [['claimed_at', 'INTEGER NOT NULL DEFAULT 0'], ['completed_count', 'INTEGER NOT NULL DEFAULT 0'], ['planned_count', 'INTEGER'], ['planned_duration_seconds', 'INTEGER'], ['planned_percent', 'REAL'], ['first_due_at', 'REAL'], ['target_amount_raw', 'TEXT'], ['token_decimals', 'INTEGER'], ['cleanup_attempted', 'INTEGER NOT NULL DEFAULT 0'], ['cancel_after_confirmation', 'INTEGER NOT NULL DEFAULT 0'], ['is_liquidation', 'INTEGER NOT NULL DEFAULT 0']]) if (!columns.some(column => column.name === name)) db.exec(`ALTER TABLE sell_jobs ADD COLUMN ${name} ${type}`);
   if (!columns.some(column => column.name === 'cancel_after_confirmation')) db.exec("UPDATE sell_jobs SET cancel_after_confirmation = 1 WHERE state = 'submitted'");
   // A submission made by the previous version was one complete sale.
   db.exec("UPDATE sell_jobs SET planned_count = 1, planned_duration_seconds = 0, first_due_at = COALESCE(buy_confirmed_at, 0) WHERE state = 'submitted' AND planned_count IS NULL");
   db.exec('CREATE TABLE IF NOT EXISTS sell_steps (job_id INTEGER NOT NULL, step_index INTEGER NOT NULL, amount TEXT NOT NULL, signature TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(job_id, step_index))');
-  const fields = 'id, idempotency_key AS idempotencyKey, mint, wallet_public_key AS walletPublicKey, buy_signature AS buySignature, buy_confirmed_at AS buyConfirmedAt, state, sell_signature AS sellSignature, next_attempt_at AS nextAttemptAt, error, completed_count AS completedCount, planned_count AS plannedCount, planned_duration_seconds AS plannedDurationSeconds, planned_percent AS plannedPercent, first_due_at AS firstDueAt, target_amount_raw AS targetAmountRaw, token_decimals AS tokenDecimals, cleanup_attempted AS cleanupAttempted, cancel_after_confirmation AS cancelAfterConfirmation';
+  const fields = 'id, idempotency_key AS idempotencyKey, mint, wallet_public_key AS walletPublicKey, buy_signature AS buySignature, buy_confirmed_at AS buyConfirmedAt, state, sell_signature AS sellSignature, next_attempt_at AS nextAttemptAt, error, completed_count AS completedCount, planned_count AS plannedCount, planned_duration_seconds AS plannedDurationSeconds, planned_percent AS plannedPercent, first_due_at AS firstDueAt, target_amount_raw AS targetAmountRaw, token_decimals AS tokenDecimals, cleanup_attempted AS cleanupAttempted, cancel_after_confirmation AS cancelAfterConfirmation, is_liquidation AS isLiquidation';
   const get = db.prepare(`SELECT ${fields} FROM sell_jobs WHERE id = ?`);
   return {
     create(key: string, mint: string, intents: SellIntent[]) {
@@ -57,14 +57,15 @@ export function createSellStore(dataDir: string) {
     get(id: number) { return get.get(id) as SellJob | undefined; },
     list() { return db.prepare(`SELECT ${fields} FROM sell_jobs ORDER BY id DESC`).all() as SellJob[]; },
     steps(id: number) { return db.prepare('SELECT step_index AS stepIndex, amount, signature, state FROM sell_steps WHERE job_id = ? ORDER BY step_index').all(id) as SellStep[]; },
-    active() { return db.prepare(`SELECT ${fields} FROM sell_jobs WHERE state IN ('awaiting_buy', 'scheduled', 'building', 'submitted', 'checking_balance', 'cleanup_building', 'verifying_balance') ORDER BY id`).all() as SellJob[]; },
+    active() { return db.prepare(`SELECT ${fields} FROM sell_jobs WHERE state IN ('awaiting_buy', 'scheduled', 'building', 'submitted', 'checking_balance', 'cleanup_building', 'verifying_balance', 'liquidation_check') ORDER BY id`).all() as SellJob[]; },
+    unresolvedForMint(walletPublicKey: string, mint: string, exceptId: number) { return !!db.prepare("SELECT 1 FROM sell_jobs WHERE wallet_public_key = ? AND mint = ? AND id <> ? AND state IN ('submitted', 'cleanup_building')").get(walletPublicKey, mint, exceptId); },
     confirmedBuy(id: number, timestamp: number) { db.prepare("UPDATE sell_jobs SET state = 'scheduled', buy_confirmed_at = ? WHERE id = ? AND state = 'awaiting_buy'").run(timestamp, id); },
     claim(id: number, plan?: { count: number; durationSeconds: number; percent: number; firstDueAt: number; targetAmountRaw: string; tokenDecimals: number }) {
       return db.prepare("UPDATE sell_jobs SET state = 'building', claimed_at = ?, planned_count = COALESCE(planned_count, ?), planned_duration_seconds = COALESCE(planned_duration_seconds, ?), planned_percent = COALESCE(planned_percent, ?), first_due_at = COALESCE(first_due_at, ?), target_amount_raw = COALESCE(target_amount_raw, ?), token_decimals = COALESCE(token_decimals, ?) WHERE id = ? AND state = 'scheduled'").run(Date.now(), plan?.count ?? null, plan?.durationSeconds ?? null, plan?.percent ?? null, plan?.firstDueAt ?? null, plan?.targetAmountRaw ?? null, plan?.tokenDecimals ?? null, id).changes === 1;
     },
-    claimCleanup(id: number) { return db.prepare("UPDATE sell_jobs SET state = 'cleanup_building', cleanup_attempted = 1, claimed_at = ? WHERE id = ? AND state = 'checking_balance' AND cleanup_attempted = 0 AND cancel_after_confirmation = 0").run(Date.now(), id).changes === 1; },
+    claimCleanup(id: number) { return db.prepare("UPDATE sell_jobs SET state = 'cleanup_building', cleanup_attempted = 1, claimed_at = ? WHERE id = ? AND state IN ('checking_balance', 'liquidation_check') AND cleanup_attempted = 0 AND cancel_after_confirmation = 0").run(Date.now(), id).changes === 1; },
     retry(id: number, nextAttemptAt: number, error: string) { db.prepare("UPDATE sell_jobs SET state = 'scheduled', next_attempt_at = ?, error = ? WHERE id = ? AND state = 'building'").run(nextAttemptAt, error, id); },
-    postpone(id: number, nextAttemptAt: number, error: string) { db.prepare("UPDATE sell_jobs SET next_attempt_at = ?, error = ? WHERE id = ? AND state IN ('scheduled', 'checking_balance', 'verifying_balance')").run(nextAttemptAt, error, id); },
+    postpone(id: number, nextAttemptAt: number, error: string) { db.prepare("UPDATE sell_jobs SET next_attempt_at = ?, error = ? WHERE id = ? AND state IN ('scheduled', 'checking_balance', 'liquidation_check', 'verifying_balance')").run(nextAttemptAt, error, id); },
     recoverBuilding() {
       db.prepare("UPDATE sell_jobs SET state = 'scheduled' WHERE state = 'building' AND sell_signature IS NULL AND claimed_at < ?").run(Date.now() - 120000);
       db.prepare("UPDATE sell_jobs SET state = 'needs_review', error = 'Cleanup build interrupted; inspect before retrying' WHERE state = 'cleanup_building' AND claimed_at < ?").run(Date.now() - 120000);
@@ -155,15 +156,16 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
           store.finish(current.id, remaining.raw === 0n ? 'confirmed' : 'needs_review', remaining.raw === 0n ? null : 'Token balance remains after cleanup sell');
           return;
         }
-        if (!wallet.sellEnabled) { store.finish(current.id, 'cancelled', 'Sell rule disabled'); return; }
-        if (current.state === 'checking_balance') {
+        if (!wallet.sellEnabled && !current.isLiquidation) { store.finish(current.id, 'cancelled', 'Sell rule disabled'); return; }
+        if (current.state === 'checking_balance' || current.state === 'liquidation_check') {
           if (Date.now() < current.nextAttemptAt) return;
+          if (current.isLiquidation && store.unresolvedForMint(current.walletPublicKey, current.mint, current.id)) return;
           const remaining = await balance(wallet, current.mint);
-          if (store.get(current.id)?.state !== 'checking_balance') return;
+          if (store.get(current.id)?.state !== current.state) return;
           if (remaining.raw === 0n) { store.finish(current.id, 'confirmed'); return; }
           if (!store.claimCleanup(current.id)) {
             const latest = store.get(current.id);
-            if (latest?.state === 'checking_balance' && latest.cleanupAttempted) store.finish(current.id, 'needs_review', 'Cleanup was already attempted');
+            if (latest?.state === current.state && latest.cleanupAttempted) store.finish(current.id, 'needs_review', 'Cleanup was already attempted');
             return;
           }
           try { await submit(current, wallet, '100%'); }
@@ -189,8 +191,8 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
         }
       } catch (error) {
         if (error instanceof Error && error.message.includes('429')) backoffUntil = Date.now() + 30000;
-        if (error instanceof Error && error.message.includes('Multiple token accounts') && ['checking_balance', 'verifying_balance'].includes(current.state)) store.finish(current.id, 'needs_review', error.message);
-        else if (['scheduled', 'checking_balance', 'verifying_balance'].includes(current.state)) store.postpone(current.id, Date.now() + 5000, error instanceof Error ? error.message : 'Sell check failed');
+        if (error instanceof Error && error.message.includes('Multiple token accounts') && ['checking_balance', 'liquidation_check', 'verifying_balance'].includes(current.state)) store.finish(current.id, 'needs_review', error.message);
+        else if (['scheduled', 'checking_balance', 'liquidation_check', 'verifying_balance'].includes(current.state)) store.postpone(current.id, Date.now() + 5000, error instanceof Error ? error.message : 'Sell check failed');
         console.error('Auto-sell check failed', current.id, error instanceof Error ? error.message : 'Unknown error');
       }
     } finally { running = false; }
