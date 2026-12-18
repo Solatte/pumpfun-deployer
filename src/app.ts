@@ -2,7 +2,8 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type { Config } from './config.js';
-import { createDeployer, requestHash, SubmissionInconclusiveError } from './deploy.js';
+import { createDeployer, requestHash } from './deploy.js';
+import { createDeployQueueStore, createDeployQueueWorker } from './deploy-queue.js';
 import { createIdempotencyStore } from './idempotency.js';
 import { createPinataClient } from './pinata.js';
 import { createPumpDevClient } from './pumpdev.js';
@@ -47,19 +48,30 @@ export function createApp(config: Config, startWorker = false) {
   const pumpdev = createPumpDevClient(config);
   const solana = createSolanaClient(config);
   const wallets = createWalletStore(config);
+  const idempotency = createIdempotencyStore(config.DATA_DIR);
+  const queue = createDeployQueueStore(config.DATA_DIR);
   const deployer = createDeployer(config, {
     pinata: createPinataClient(config),
     pumpdev,
     solana,
-    idempotency: createIdempotencyStore(config.DATA_DIR),
+    idempotency,
     wallets
   });
   if (startWorker) {
+    createDeployQueueWorker(config, queue, deployer, idempotency, solana).start();
     const sells = createSellStore(config.DATA_DIR);
     createBuyWorker(config, createBuyStore(config.DATA_DIR), wallets, pumpdev, sells).start();
     createSellWorker(config, sells, wallets, pumpdev).start();
   }
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+  app.get('/api/deploy/:jobId', auth(config.AUTHORIZATION_KEY), (req, res) => {
+    const id = Number(req.params.jobId);
+    if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'Invalid deployment job ID' });
+    const job = queue.get(id);
+    if (!job) return res.status(404).json({ error: 'Deployment job not found' });
+    const submission = job.state === 'inconclusive' ? idempotency.getSubmission(job.idempotencyKey) : undefined;
+    return res.json({ ...job, ...(submission ? { submission: { mint: submission.mint, bundleId: submission.bundleId ?? null, signatures: submission.signatures } } : {}) });
+  });
   app.post('/api/deploy', auth(config.AUTHORIZATION_KEY), async (req, res) => {
     const key = req.header('idempotency-key');
     if (!key) return res.status(400).json({ error: 'Idempotency-Key header is required' });
@@ -72,12 +84,11 @@ export function createApp(config: Config, startWorker = false) {
         requestHash: requestHash(parsed.data),
         request: { ...requestWithoutImage, imageBase64Length: imageBase64.length }
       });
-      return res.status(200).json(await deployer.deploy(key, parsed.data));
+      return res.status(202).json(queue.enqueue(key, parsed.data, config));
     } catch (error) {
-      if (error instanceof SubmissionInconclusiveError) return res.status(202).json({ error: error.message, mint: error.submission.mint, bundleId: error.submission.bundleId ?? null, signatures: error.submission.signatures, idempotencyKey: key });
       const message = error instanceof Error ? error.message : 'Deployment failed';
       const conflict = message.includes('Idempotency-Key');
-      return res.status(conflict ? 409 : 502).json({ error: message });
+      return res.status(conflict ? 409 : 400).json({ error: message });
     }
   });
   return app;

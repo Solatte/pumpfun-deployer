@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { Connection, VersionedTransaction } from '@solana/web3.js';
-import bs58 from 'bs58';
 import type { Config } from './config.js';
 import type { WalletStore } from './wallets.js';
 import type { PumpDevClient } from './pumpdev.js';
 import type { SellStore } from './sells.js';
+import { createHeliusSender, type SenderClient } from './helius-sender.js';
 
 export type BuyIntent = { walletPublicKey: string; amountSol: number; delaySeconds: number; sellPercent: number };
 export type BuyJob = { id: number; idempotencyKey: string; mint: string; createSignature: string; walletPublicKey: string; amountSol: number; delaySeconds: number; sellPercent: number; createConfirmedAt: number | null; state: string; buySignature: string | null; signedTransaction: Buffer | null; nextAttemptAt: number; error: string | null };
@@ -34,9 +34,9 @@ export function createBuyStore(dataDir: string) {
 }
 
 export type BuyStore = ReturnType<typeof createBuyStore>;
-export type BuyRpc = Pick<Connection, 'getTransaction' | 'getSignatureStatuses' | 'isBlockhashValid' | 'sendRawTransaction'>;
+export type BuyRpc = Pick<Connection, 'getTransaction' | 'getSignatureStatuses' | 'isBlockhashValid'>;
 
-export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<WalletStore, 'snapshot'>, pumpdev: Pick<PumpDevClient, 'createTrade'>, sells: Pick<SellStore, 'create'>, rpc: BuyRpc = new Connection(config.RPC_URL, config.CONFIRMATION)) {
+export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<WalletStore, 'snapshot'>, pumpdev: Pick<PumpDevClient, 'createTrade'>, sells: Pick<SellStore, 'create'>, rpc: BuyRpc = new Connection(config.RPC_URL, config.CONFIRMATION), sender: SenderClient = createHeliusSender(config)) {
   let running = false;
   let cursor = 0;
   let backoffUntil = 0;
@@ -65,7 +65,7 @@ export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<W
               const validity = await rpc.isBlockhashValid(blockhash, { commitment: 'confirmed' });
               if (!validity.value) { store.finish(current.id, 'expired', 'Blockhash expired and signature has no RPC status; reconcile manually'); continue; }
               store.postponeRebroadcast(current.id);
-              try { await rpc.sendRawTransaction(current.signedTransaction, { skipPreflight: false, maxRetries: 3 }); }
+              try { await sender.send(current.signedTransaction, current.buySignature!); }
               catch { /* Keep the signed transaction for inspection; never build another automatically. */ }
             }
             continue;
@@ -84,12 +84,10 @@ export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<W
             const tx = VersionedTransaction.deserialize(bytes);
             const required = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures).map(key => key.toBase58());
             if (required.length !== 1 || required[0] !== wallet.publicKey || !tx.message.staticAccountKeys.some(key => key.toBase58() === current.mint)) throw new Error('Buy transaction does not match wallet and mint');
-            tx.sign([wallet.keypair]);
-            const signed = tx.serialize();
-            const signature = bs58.encode(tx.signatures[0]);
+            const { signed, signature } = await sender.prepare(tx, [wallet.keypair], wallets.snapshot().jitoTipSol);
             if (!store.submitted(current.id, signature, signed)) continue;
             store.postponeRebroadcast(current.id);
-            await rpc.sendRawTransaction(signed, { skipPreflight: false, maxRetries: 3 });
+            await sender.send(signed, signature);
           } catch (error) {
             if (store.get(current.id)?.state === 'building') store.retry(current.id, Date.now() + 5000, error instanceof Error ? error.message : 'Buy build failed');
           }

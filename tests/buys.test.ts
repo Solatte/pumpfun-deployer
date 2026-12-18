@@ -5,11 +5,21 @@ import path from 'node:path';
 import { Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction, type Connection } from '@solana/web3.js';
 import bs58 from 'bs58';
 import Database from 'better-sqlite3';
-import { createBuyStore, createBuyWorker } from '../src/buys.js';
+import { createBuyStore, createBuyWorker as createRealBuyWorker } from '../src/buys.js';
+import type { SenderClient } from '../src/helius-sender.js';
 import { createIdempotencyStore } from '../src/idempotency.js';
 import { createSellStore } from '../src/sells.js';
 import { createWalletStore } from '../src/wallets.js';
 import { testConfig } from './test-helpers.js';
+
+function createBuyWorker(...args: Parameters<typeof createRealBuyWorker>) {
+  const rpc = args[5] as Connection;
+  const sender: SenderClient = {
+    async prepare(tx, signers) { tx.sign(signers); return { signed: tx.serialize(), signature: bs58.encode(tx.signatures[0]) }; },
+    async send(signed) { await rpc.sendRawTransaction(signed); }
+  };
+  return createRealBuyWorker(...args.slice(0, 6) as Parameters<typeof createRealBuyWorker>, sender);
+}
 
 describe('durable delayed buys', () => {
   it('schedules each wallet from confirmed creation, signs once, and creates a sell job after buy confirmation', async () => {

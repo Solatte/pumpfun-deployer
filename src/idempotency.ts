@@ -50,17 +50,19 @@ export function createIdempotencyStore(dataDir: string): IdempotencyStore {
   db.exec('CREATE TABLE IF NOT EXISTS request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL, request_hash TEXT NOT NULL, request_json TEXT NOT NULL, received_at TEXT NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS uncertain_submission (key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, created_at TEXT NOT NULL)');
   db.exec(SELL_JOBS_SCHEMA);
+  const sellColumns = db.pragma('table_info(sell_jobs)') as { name: string }[];
+  if (!sellColumns.some(column => column.name === 'sell_strategy')) db.exec('ALTER TABLE sell_jobs ADD COLUMN sell_strategy INTEGER NOT NULL DEFAULT 1');
   db.exec(BUY_JOBS_SCHEMA);
   const columns = db.pragma('table_info(uncertain_submission)') as { name: string }[];
   for (const [name, type] of [['mint', 'TEXT'], ['signatures_json', 'TEXT'], ['metadata_uri', 'TEXT'], ['buy_amount_sol', 'REAL'], ['bundle_id', 'TEXT']]) {
     if (!columns.some(column => column.name === name)) db.exec(`ALTER TABLE uncertain_submission ADD COLUMN ${name} ${type}`);
   }
   const read = db.prepare('SELECT request_hash, result_json FROM idempotency WHERE key = ?');
-  const write = db.prepare('INSERT INTO idempotency (key, request_hash, result_json, created_at) VALUES (?, ?, ?, ?)');
+  const write = db.prepare('INSERT OR IGNORE INTO idempotency (key, request_hash, result_json, created_at) VALUES (?, ?, ?, ?)');
   const log = db.prepare('INSERT INTO request_log (idempotency_key, request_hash, request_json, received_at) VALUES (?, ?, ?, ?)');
   const uncertain = db.prepare('SELECT * FROM uncertain_submission WHERE key = ?');
   const reserve = db.prepare('INSERT INTO uncertain_submission (key, request_hash, created_at, mint, signatures_json, metadata_uri, buy_amount_sol) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const insertSell = db.prepare('INSERT OR IGNORE INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature) VALUES (?, ?, ?, ?)');
+  const insertSell = db.prepare('INSERT OR IGNORE INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature, sell_strategy) VALUES (?, ?, ?, ?, 2)');
   const insertBuy = db.prepare('INSERT OR IGNORE INTO buy_jobs (idempotency_key, mint, create_signature, wallet_public_key, amount_sol, delay_seconds, sell_percent) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const reserveWithSells = db.transaction((submission: BundleSubmission, intents: SellIntent[], buyIntents: BuyIntent[]) => {
     reserve.run(submission.key, submission.requestHash, new Date().toISOString(), submission.mint, JSON.stringify(submission.signatures), submission.metadataUri, submission.buyAmountSol);

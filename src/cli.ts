@@ -7,7 +7,7 @@ import { createSellStore, sellDueAt } from './sells.js';
 import { createBuyStore } from './buys.js';
 
 const [group, action, ...args] = process.argv.slice(2);
-const usage = 'Usage: npm run config -- wallet list | wallet add <amount-sol> | wallet remove <position> | wallet move <from> <to> | wallet set-amount <position> <amount-sol> | wallet set-buy-delay <position> <seconds> | wallet set-sell <position> <total-sell-duration-seconds> <interval-count> | wallet clear-sell <position> | buys list | buys inspect <job-id> | sells list | sells inspect <job-id> | mode <single|bundle> | tip <sol> | show | submission <idempotency-key>';
+const usage = 'Usage: npm run config -- wallet list | wallet add <amount-sol> | wallet remove <position> | wallet move <from> <to> | wallet set-amount <position> <amount-sol> | wallet set-buy-delay <position> <seconds> | wallet set-sell <position> <total-sell-duration-seconds> <interval-count> | wallet set-sell-hold <position> <seconds> | wallet clear-sell <position> | buys list | buys inspect <job-id> | sells list | sells inspect <job-id> | mode <single|bundle> | tip <sol> | show | submission <idempotency-key>';
 const integer = (value: string) => { const n = Number(value); if (!Number.isInteger(n)) throw new Error('Invalid wallet position'); return n; };
 const number = (value: string) => { const n = Number(value); if (!value || !Number.isFinite(n)) throw new Error('Invalid SOL amount'); return n; };
 
@@ -52,8 +52,9 @@ async function main() {
     const current = new Map(createWalletStore(config).list().map(wallet => [wallet.publicKey, wallet]));
     console.table(createSellStore(config.DATA_DIR).list().map(job => {
       const wallet = current.get(job.walletPublicKey);
-      const dueAt = sellDueAt(job, wallet?.sellDurationSeconds ?? 0, wallet?.sellCount ?? 1);
-      return { ...job, dueAt: dueAt !== null ? new Date(dueAt * 1000).toISOString() : null, sellDurationSeconds: job.plannedDurationSeconds ?? wallet?.sellDurationSeconds ?? null, sellCount: job.plannedCount ?? wallet?.sellCount ?? null };
+      const dueAt = sellDueAt(job, wallet?.sellStartDelaySeconds ?? 0, wallet?.sellDurationSeconds ?? 0, wallet?.sellCount ?? 1);
+      const { signedTransaction: _signedTransaction, ...safeJob } = job;
+      return { ...safeJob, dueAt: dueAt !== null ? new Date(dueAt * 1000).toISOString() : null, sellStartDelaySeconds: job.firstDueAt !== null && job.buyConfirmedAt !== null ? job.firstDueAt - job.buyConfirmedAt : wallet?.sellStartDelaySeconds ?? null, sellDurationSeconds: job.plannedDurationSeconds ?? wallet?.sellDurationSeconds ?? null, sellCount: job.plannedCount ?? wallet?.sellCount ?? null };
     }));
     return;
   }
@@ -73,8 +74,9 @@ async function main() {
     const job = sells.get(integer(args[0]));
     if (!job) throw new Error('Sell job not found');
     const wallet = createWalletStore(config).list().find(item => item.publicKey === job.walletPublicKey);
-    const dueAt = sellDueAt(job, wallet?.sellDurationSeconds ?? 0, wallet?.sellCount ?? 1);
-    console.log({ ...job, sellDurationSeconds: job.plannedDurationSeconds ?? wallet?.sellDurationSeconds ?? null, dueAt: dueAt !== null ? new Date(dueAt * 1000).toISOString() : null, steps: sells.steps(job.id) });
+    const dueAt = sellDueAt(job, wallet?.sellStartDelaySeconds ?? 0, wallet?.sellDurationSeconds ?? 0, wallet?.sellCount ?? 1);
+    const { signedTransaction: _signedTransaction, ...safeJob } = job;
+    console.log({ ...safeJob, sellStartDelaySeconds: job.firstDueAt !== null && job.buyConfirmedAt !== null ? job.firstDueAt - job.buyConfirmedAt : wallet?.sellStartDelaySeconds ?? null, sellDurationSeconds: job.plannedDurationSeconds ?? wallet?.sellDurationSeconds ?? null, dueAt: dueAt !== null ? new Date(dueAt * 1000).toISOString() : null, steps: sells.steps(job.id), finalAttempts: sells.finalAttempts(job.id) });
     return;
   }
   const store = createWalletStore(config);
@@ -85,6 +87,7 @@ async function main() {
   else if (group === 'wallet' && action === 'set-amount' && args.length === 2) store.setAmount(integer(args[0]), number(args[1]));
   else if (group === 'wallet' && action === 'set-buy-delay' && args.length === 2) store.setBuyDelay(integer(args[0]), number(args[1]));
   else if (group === 'wallet' && action === 'set-sell' && args.length === 3) store.setSell(integer(args[0]), number(args[1]), integer(args[2]));
+  else if (group === 'wallet' && action === 'set-sell-hold' && args.length === 2) store.setSellHold(integer(args[0]), number(args[1]));
   else if (group === 'wallet' && action === 'clear-sell' && args.length === 1) console.log({ queuedLiquidationMints: store.clearSell(integer(args[0])) });
   else if (group === 'mode' && action && args.length === 0) store.setMode(action);
   else if (group === 'tip' && action && args.length === 0) store.setTip(number(action));

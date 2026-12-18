@@ -4,6 +4,7 @@ import type { Config } from './config.js';
 import type { LaunchWallet } from './wallets.js';
 import type { BundleResponse } from './pumpdev.js';
 import type { BundleSubmission } from './idempotency.js';
+import { createHeliusSender, type SenderClient } from './helius-sender.js';
 
 export type ChainCheck = 'confirmed' | 'pending' | 'failed';
 type BundleStatus = { confirmation_status?: string; err?: unknown } | null;
@@ -31,12 +32,12 @@ export async function checkBundleOnChain(connection: Pick<Connection, 'getTransa
 }
 
 export type SolanaClient = {
-  signAndSend(transaction: string, mintSecretKey: string, creator: LaunchWallet, beforeSend?: (mint: string, signature: string) => void): Promise<string>;
+  signAndSend(transaction: string, mintSecretKey: string, creator: LaunchWallet, beforeSend?: (mint: string, signature: string) => void, senderTipSol?: number): Promise<string>;
   submitBundle(bundle: BundleResponse, wallets: LaunchWallet[], callbacks: { beforeSend(mint: string, signatures: string[]): void; onBundleId(bundleId: string): void }): Promise<{ bundleId: string; signatures: string[] }>;
   checkBundle(submission: Pick<BundleSubmission, 'mint' | 'signatures'>): Promise<ChainCheck>;
 };
 
-export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION)): SolanaClient {
+export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION), sender?: SenderClient): SolanaClient {
   const callJito = async (method: string, params: unknown[]) => {
     const response = await fetchImpl(`${config.JITO_URL.replace(/\/$/, '')}/api/v1/bundles`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
     const result = await response.json() as { result?: { value?: BundleStatus[] } | string; error?: unknown };
@@ -44,12 +45,21 @@ export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fet
     return result.result;
   };
   return {
-    async signAndSend(encodedTransaction, mintSecretKey, creator, beforeSend) {
+    async signAndSend(encodedTransaction, mintSecretKey, creator, beforeSend, senderTipSol) {
       const mint = Keypair.fromSecretKey(bs58.decode(mintSecretKey));
       const transaction = VersionedTransaction.deserialize(bs58.decode(encodedTransaction));
-      transaction.sign([creator.keypair, mint]);
-      beforeSend?.(mint.publicKey.toBase58(), bs58.encode(transaction.signatures[0]));
-      const signature = await connection.sendRawTransaction(transaction.serialize(), { skipPreflight: true, maxRetries: 3 });
+      let signature: string;
+      if (senderTipSol !== undefined) {
+        const helius = sender ?? createHeliusSender(config);
+        const prepared = await helius.prepare(transaction, [creator.keypair, mint], senderTipSol);
+        signature = prepared.signature;
+        beforeSend?.(mint.publicKey.toBase58(), signature);
+        await helius.send(prepared.signed, signature);
+      } else {
+        transaction.sign([creator.keypair, mint]);
+        beforeSend?.(mint.publicKey.toBase58(), bs58.encode(transaction.signatures[0]));
+        signature = await connection.sendRawTransaction(transaction.serialize(), { skipPreflight: true, maxRetries: 3 });
+      }
       const confirmation = await connection.confirmTransaction(signature, config.CONFIRMATION);
       if (confirmation.value.err) throw new Error('Solana transaction failed');
       return signature;

@@ -33,7 +33,9 @@ export class SubmissionInconclusiveError extends Error {
   }
 }
 
-function completedBundle(submission: BundleSubmission): DeployResult {
+export class DeploymentConfigurationError extends Error {}
+
+export function completedBundle(submission: BundleSubmission): DeployResult {
   return { mint: submission.mint, signature: submission.signatures[0], signatures: submission.signatures, ...(submission.bundleId ? { bundleId: submission.bundleId } : {}), metadataUri: submission.metadataUri, tokenUrl: `https://pump.fun/${submission.mint}`, buyAmountSol: submission.buyAmountSol, idempotencyKey: submission.key };
 }
 
@@ -43,8 +45,8 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
     logRequest(audit: RequestAudit): void {
       deps.idempotency.logRequest(audit);
     },
-    async deploy(key: string, request: DeployRequest): Promise<DeployResult> {
-      const hash = requestHash(request);
+    async deploy(key: string, request: DeployRequest, queuedRequestHash?: string, assertClaim?: () => void): Promise<DeployResult> {
+      const hash = queuedRequestHash ?? requestHash(request);
       const previous = deps.idempotency.get(key);
       if (previous) {
         if (previous.requestHash !== hash) throw new Error('Idempotency-Key was already used with a different request');
@@ -69,9 +71,9 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
       const operation = (async () => {
         const settings = deps.wallets.snapshot();
         const [creator, ...additional] = settings.wallets;
-        if (!creator) throw new Error('No creator wallet configured; add wallet 1 using the CLI');
+        if (!creator) throw new DeploymentConfigurationError('No creator wallet configured; add wallet 1 using the CLI');
         const buyers = additional.filter(wallet => wallet.amountSol > 0);
-        if (settings.mode === 'bundle' && (Number(creator.amountSol > 0) + buyers.length < 2)) throw new Error('Bundle mode requires at least two wallets with positive buy amounts');
+        if (settings.mode === 'bundle' && (Number(creator.amountSol > 0) + buyers.length < 2)) throw new DeploymentConfigurationError('Bundle mode requires at least two wallets with positive buy amounts');
         const activeBuyers = settings.mode === 'bundle' ? [creator, ...buyers].filter(wallet => wallet.amountSol > 0) : creator.amountSol > 0 ? [creator] : [];
         const immediateBuyers = activeBuyers.filter(wallet => !(wallet.buyDelaySeconds > 0));
         const delayedBuyers = activeBuyers.filter(wallet => wallet.buyDelaySeconds > 0);
@@ -99,6 +101,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
           try {
             await deps.solana.submitBundle(created, bundleWallets, {
               beforeSend(mint, signatures) {
+                assertClaim?.();
                 deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures, metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, immediateBuyers.map((wallet, index) => ({ walletPublicKey: wallet.publicKey, buySignature: signatures[index + 1], sellPercent: wallet.sellPercent })), delayedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds, sellPercent: wallet.sellPercent })));
               },
               onBundleId(bundleId) { deps.idempotency.setBundleId(key, bundleId); }
@@ -114,8 +117,9 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
           let signature: string;
           try {
             signature = await deps.solana.signAndSend(created.transaction, created.mintSecretKey, creator, (mint, signed) => {
+              assertClaim?.();
               deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures: [signed], metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, settings.mode === 'single' && creatorBuysAtCreation ? [{ walletPublicKey: creator.publicKey, buySignature: signed, sellPercent: creator.sellPercent }] : [], delayedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds, sellPercent: wallet.sellPercent })));
-            });
+            }, creatorBuysAtCreation ? settings.jitoTipSol : undefined);
           } catch (error) {
             const pending = deps.idempotency.getSubmission(key);
             if (pending) throw new SubmissionInconclusiveError(pending);

@@ -42,7 +42,11 @@ describe('wallet configuration', () => {
       store.move(2, 1);
       expect(store.snapshot().wallets[0].publicKey).toBe(keys[1].publicKey.toBase58());
       store.setSell(1, 60, 4);
-      expect(store.list()[0]).toMatchObject({ sellDurationSeconds: 60, sellCount: 4, sellEnabled: true });
+      store.setSellHold(1, 300);
+      expect(store.list()[0]).toMatchObject({ sellStartDelaySeconds: 300, sellDurationSeconds: 60, sellCount: 4, sellEnabled: true });
+      expect(store.snapshot().wallets[0].sellStartDelaySeconds).toBe(300);
+      expect(() => store.setSellHold(1, -1)).toThrow();
+      expect(() => store.setSellHold(1, 1.5)).toThrow();
       store.setBuyDelay(1, 30);
       expect(store.snapshot().wallets[0].buyDelaySeconds).toBe(30);
       expect(() => store.setBuyDelay(1, -1)).toThrow();
@@ -52,7 +56,7 @@ describe('wallet configuration', () => {
       expect(() => store.setSell(1, 60, 2)).toThrow();
       expect(() => store.setSell(1, 60, 101)).toThrow();
       store.clearSell(1);
-      expect(store.list()[0]).toMatchObject({ sellEnabled: false });
+      expect(store.list()[0]).toMatchObject({ sellEnabled: false, sellStartDelaySeconds: 0 });
       store.setAmount(2, 0);
       expect(store.snapshot().wallets[1].amountSol).toBe(0);
       store.remove(4);

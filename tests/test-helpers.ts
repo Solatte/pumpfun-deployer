@@ -10,10 +10,12 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     PINATA_JWT: 'pinata-secret',
     PINATA_GATEWAY: 'https://gateway.example.com/ipfs',
     JITO_URL: 'https://jito.example.com',
+    HELIUS_SENDER_URL: 'https://mainnet.helius-rpc.com/fast',
     SLIPPAGE: 90,
     PRIORITY_FEE: 0.0005,
     MAX_IMAGE_BYTES: 5 * 1024 * 1024,
     CONFIRMATION: 'confirmed',
+    DEPLOY_INTERVAL_SECONDS: 120,
     DATA_DIR: './data',
     ...overrides
   };

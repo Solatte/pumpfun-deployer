@@ -16,10 +16,27 @@ describe('submission persistence', () => {
       expect(second.getSubmission('new')).toMatchObject({ mint: 'mint', signatures: ['create', 'buy'], bundleId: 'bundle-id' });
       expect(readBundleSubmission(dir, 'new')).toMatchObject({ mint: 'mint', signatures: ['create', 'buy'] });
       const db = new Database(path.join(dir, 'deployer.sqlite'));
-      expect((db.prepare('SELECT buy_signature FROM sell_jobs WHERE idempotency_key = ?').get('new') as { buy_signature: string }).buy_signature).toBe('buy');
+      expect(db.prepare('SELECT buy_signature, sell_strategy FROM sell_jobs WHERE idempotency_key = ?').get('new')).toMatchObject({ buy_signature: 'buy', sell_strategy: 2 });
       db.prepare('INSERT INTO uncertain_submission (key, request_hash, created_at) VALUES (?, ?, ?)').run('legacy', 'old-hash', new Date().toISOString());
       expect(second.getSubmission('legacy')).toMatchObject({ mint: '', signatures: [] });
       db.close();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('upgrades an existing sell table before an immediate creator buy is reserved', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-strategy-migration-'));
+    try {
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.exec("CREATE TABLE sell_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL, mint TEXT NOT NULL, wallet_public_key TEXT NOT NULL, buy_signature TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'awaiting_buy', UNIQUE(idempotency_key, wallet_public_key))");
+      db.prepare("INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature) VALUES ('old', 'old-mint', 'old-wallet', 'old-buy')").run();
+      db.close();
+      const store = createIdempotencyStore(dir);
+      store.reserveSubmission({ key: 'new', requestHash: 'hash', mint: 'new-mint', signatures: ['create'], metadataUri: 'uri', buyAmountSol: 0.49 }, [{ walletPublicKey: 'creator', buySignature: 'create', sellPercent: 100 }]);
+      const check = new Database(path.join(dir, 'deployer.sqlite'));
+      expect(check.prepare('SELECT idempotency_key, sell_strategy FROM sell_jobs ORDER BY id').all()).toEqual([
+        { idempotency_key: 'old', sell_strategy: 1 },
+        { idempotency_key: 'new', sell_strategy: 2 }
+      ]);
+      check.close();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

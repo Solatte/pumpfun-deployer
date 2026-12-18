@@ -7,7 +7,7 @@ import bs58 from 'bs58';
 import type { Config } from './config.js';
 import { createSellStore } from './sells.js';
 
-export type LaunchWallet = { publicKey: string; keypair: Keypair; amountSol: number; buyDelaySeconds: number; sellHoldSeconds: number; sellPercent: number; sellDurationSeconds: number; sellCount: number; sellEnabled: boolean };
+export type LaunchWallet = { publicKey: string; keypair: Keypair; amountSol: number; buyDelaySeconds: number; sellHoldSeconds: number; sellStartDelaySeconds: number; sellPercent: number; sellDurationSeconds: number; sellCount: number; sellEnabled: boolean };
 export type LaunchSettings = { mode: 'single' | 'bundle'; jitoTipSol: number; wallets: LaunchWallet[] };
 
 export function parseKeypair(secret: string): Keypair {
@@ -24,10 +24,11 @@ export function createWalletStore(config: Config) {
   fs.chmodSync(path.join(config.DATA_DIR, 'deployer.sqlite'), 0o600);
   db.pragma('journal_mode = WAL');
   db.exec('CREATE TABLE IF NOT EXISTS launch_settings (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, jito_tip_sol REAL NOT NULL)');
-  db.exec("INSERT OR IGNORE INTO launch_settings VALUES (1, 'single', 0.03)");
+  db.exec("INSERT OR IGNORE INTO launch_settings VALUES (1, 'single', 0.0001)");
   db.exec('CREATE TABLE IF NOT EXISTS wallets (position INTEGER PRIMARY KEY, public_key TEXT NOT NULL UNIQUE, secret BLOB NOT NULL, amount_sol REAL NOT NULL)');
   const walletColumns = db.pragma('table_info(wallets)') as { name: string }[];
   if (!walletColumns.some(column => column.name === 'sell_hold_seconds')) db.exec('ALTER TABLE wallets ADD COLUMN sell_hold_seconds INTEGER NOT NULL DEFAULT 0');
+  if (!walletColumns.some(column => column.name === 'sell_start_delay_seconds')) db.exec('ALTER TABLE wallets ADD COLUMN sell_start_delay_seconds INTEGER NOT NULL DEFAULT 0');
   if (!walletColumns.some(column => column.name === 'sell_percent')) db.exec('ALTER TABLE wallets ADD COLUMN sell_percent REAL NOT NULL DEFAULT 0');
   if (!walletColumns.some(column => column.name === 'buy_delay_seconds')) db.exec('ALTER TABLE wallets ADD COLUMN buy_delay_seconds INTEGER NOT NULL DEFAULT 0');
   if (!walletColumns.some(column => column.name === 'sell_duration_seconds')) db.exec('ALTER TABLE wallets ADD COLUMN sell_duration_seconds INTEGER NOT NULL DEFAULT 0');
@@ -51,24 +52,24 @@ export function createWalletStore(config: Config) {
     decipher.setAuthTag(blob.subarray(blob.length - 16));
     return Buffer.concat([decipher.update(blob.subarray(12, -16)), decipher.final()]);
   };
-  type Row = { position: number; public_key: string; secret: Buffer; amount_sol: number; buy_delay_seconds: number; sell_hold_seconds: number; sell_percent: number; sell_duration_seconds: number; sell_count: number; sell_enabled: number };
-  const rows = () => db.prepare('SELECT position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled FROM wallets ORDER BY position').all() as Row[];
+  type Row = { position: number; public_key: string; secret: Buffer; amount_sol: number; buy_delay_seconds: number; sell_hold_seconds: number; sell_start_delay_seconds: number; sell_percent: number; sell_duration_seconds: number; sell_count: number; sell_enabled: number };
+  const rows = () => db.prepare('SELECT position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled FROM wallets ORDER BY position').all() as Row[];
   const writeRows = db.transaction((items: Row[]) => {
     db.prepare('DELETE FROM wallets').run();
-    const insert = db.prepare('INSERT INTO wallets (position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-    items.forEach((item, index) => insert.run(index + 1, item.public_key, item.secret, item.amount_sol, item.buy_delay_seconds, item.sell_hold_seconds, item.sell_percent, item.sell_duration_seconds, item.sell_count, item.sell_enabled));
+    const insert = db.prepare('INSERT INTO wallets (position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    items.forEach((item, index) => insert.run(index + 1, item.public_key, item.secret, item.amount_sol, item.buy_delay_seconds, item.sell_hold_seconds, item.sell_start_delay_seconds, item.sell_percent, item.sell_duration_seconds, item.sell_count, item.sell_enabled));
   });
   const amount = (value: number) => {
     if (!Number.isFinite(value) || value < 0) throw new Error('Buy amount must be a nonnegative SOL number');
   };
   return {
-    list() { return rows().map(({ position, public_key, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_count, sell_enabled }) => ({ position, publicKey: public_key, amountSol: amount_sol, buyDelaySeconds: buy_delay_seconds, sellDurationSeconds: sell_hold_seconds, sellCount: sell_count, sellEnabled: sell_enabled === 1 })); },
+    list() { return rows().map(({ position, public_key, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_count, sell_enabled }) => ({ position, publicKey: public_key, amountSol: amount_sol, buyDelaySeconds: buy_delay_seconds, sellDurationSeconds: sell_hold_seconds, sellStartDelaySeconds: sell_start_delay_seconds, sellCount: sell_count, sellEnabled: sell_enabled === 1 })); },
     snapshot(): LaunchSettings {
       const settings = db.prepare('SELECT mode, jito_tip_sol FROM launch_settings WHERE id = 1').get() as { mode: 'single' | 'bundle'; jito_tip_sol: number };
       const wallets = rows().map(row => {
         const keypair = Keypair.fromSecretKey(decrypt(row.secret));
         if (keypair.publicKey.toBase58() !== row.public_key) throw new Error('Wallet configuration is corrupt');
-        return { publicKey: row.public_key, keypair, amountSol: row.amount_sol, buyDelaySeconds: row.buy_delay_seconds, sellHoldSeconds: row.sell_hold_seconds, sellPercent: row.sell_percent, sellDurationSeconds: row.sell_duration_seconds, sellCount: row.sell_count, sellEnabled: row.sell_enabled === 1 };
+        return { publicKey: row.public_key, keypair, amountSol: row.amount_sol, buyDelaySeconds: row.buy_delay_seconds, sellHoldSeconds: row.sell_hold_seconds, sellStartDelaySeconds: row.sell_start_delay_seconds, sellPercent: row.sell_percent, sellDurationSeconds: row.sell_hold_seconds, sellCount: row.sell_count, sellEnabled: row.sell_enabled === 1 };
       });
       return { mode: settings.mode, jitoTipSol: settings.jito_tip_sol, wallets };
     },
@@ -80,7 +81,7 @@ export function createWalletStore(config: Config) {
       const keypair = parseKeypair(secret);
       const publicKey = keypair.publicKey.toBase58();
       if (items.some(item => item.public_key === publicKey)) throw new Error('Wallet already configured');
-      items.push({ position: items.length + 1, public_key: publicKey, secret: encrypt(keypair.secretKey), amount_sol: amountSol, buy_delay_seconds: 0, sell_hold_seconds: 0, sell_percent: 0, sell_duration_seconds: 0, sell_count: 1, sell_enabled: 0 });
+      items.push({ position: items.length + 1, public_key: publicKey, secret: encrypt(keypair.secretKey), amount_sol: amountSol, buy_delay_seconds: 0, sell_hold_seconds: 0, sell_start_delay_seconds: 0, sell_percent: 0, sell_duration_seconds: 0, sell_count: 1, sell_enabled: 0 });
       writeRows(items);
       return publicKey;
     },
@@ -117,6 +118,10 @@ export function createWalletStore(config: Config) {
       if (!Number.isSafeInteger(durationSeconds) || durationSeconds < count) throw new Error('Sell duration must be at least the sell count in seconds');
       if (!Number.isInteger(position) || db.prepare('UPDATE wallets SET sell_hold_seconds = ?, sell_percent = 100, sell_duration_seconds = 0, sell_count = ?, sell_enabled = 1 WHERE position = ?').run(durationSeconds, count, position).changes !== 1) throw new Error('Invalid wallet position');
     },
+    setSellHold(position: number, seconds: number) {
+      if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error('Sell hold must be a nonnegative integer in seconds');
+      if (!Number.isInteger(position) || db.prepare('UPDATE wallets SET sell_start_delay_seconds = ? WHERE position = ?').run(seconds, position).changes !== 1) throw new Error('Invalid wallet position');
+    },
     clearSell(position: number) {
       if (!Number.isInteger(position)) throw new Error('Invalid wallet position');
       createSellStore(config.DATA_DIR);
@@ -125,7 +130,7 @@ export function createWalletStore(config: Config) {
         if (!wallet) throw new Error('Invalid wallet position');
         const hasJobs = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sell_jobs'").get();
         const mints = hasJobs ? db.prepare("SELECT DISTINCT mint FROM sell_jobs WHERE wallet_public_key = ? AND state IN ('awaiting_buy', 'scheduled', 'building', 'submitted', 'checking_balance', 'cleanup_building', 'verifying_balance')").all(wallet.publicKey) as { mint: string }[] : [];
-        db.prepare('UPDATE wallets SET sell_enabled = 0, sell_percent = 0, sell_hold_seconds = 0, sell_count = 1 WHERE position = ?').run(position);
+        db.prepare('UPDATE wallets SET sell_enabled = 0, sell_percent = 0, sell_hold_seconds = 0, sell_start_delay_seconds = 0, sell_count = 1 WHERE position = ?').run(position);
         if (!hasJobs) return [] as string[];
         db.prepare("UPDATE sell_jobs SET state = 'cancelled', error = 'Sell rule cleared' WHERE wallet_public_key = ? AND is_liquidation = 0 AND state IN ('awaiting_buy', 'scheduled', 'building', 'checking_balance', 'cleanup_building')").run(wallet.publicKey);
         db.prepare("UPDATE sell_jobs SET cancel_after_confirmation = 1 WHERE wallet_public_key = ? AND is_liquidation = 0 AND state = 'submitted'").run(wallet.publicKey);
