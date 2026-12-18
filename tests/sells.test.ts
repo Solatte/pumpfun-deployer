@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction, type Connection } from '@solana/web3.js';
 import bs58 from 'bs58';
 import Database from 'better-sqlite3';
-import { createSellStore, createSellWorker as createRealSellWorker, SELL_JOBS_SCHEMA, stepAmountRaw, pumpDevRawAmount, verifySimulatedDebit, createSellSimulator, sellDueAt } from '../src/sells.js';
+import { createSellStore, createSellWorker as createRealSellWorker, SELL_JOBS_SCHEMA, stepAmountRaw, verifySimulatedDebit, createSellSimulator, sellDueAt } from '../src/sells.js';
 import type { SenderClient } from '../src/helius-sender.js';
 import { createWalletStore } from '../src/wallets.js';
 import { testConfig } from './test-helpers.js';
@@ -39,6 +39,51 @@ function createSellWorker(...args: Parameters<typeof createRealSellWorker>) {
 }
 
 describe('durable auto-sells', () => {
+  it('sells the entire balance once at 15 seconds and resumes that plan after restart', async () => {
+    vi.useFakeTimers();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-single-sell-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 15, 1);
+      const store = createSellStore(dir);
+      store.create('single-sell', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      store.confirmedBuy(id, 1000);
+      expect(sellDueAt(store.get(id)!, 0, 15, 1)).toBe(1015);
+      expect(sellDueAt(store.get(id)!, 5, 15, 1)).toBe(1020);
+      let sent = false;
+      const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: sent ? '0' : '1000000', decimals: 6 } } } } } }] }));
+      const getTransaction = vi.fn(async () => ({ meta: { err: null } }));
+      const sendRawTransaction = vi.fn(async () => { sent = true; return 'sent'; });
+      const createSell = vi.fn(async (payload: Record<string, unknown>) => {
+        expect(payload.amountRaw).toBe(1000000n);
+        return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
+      });
+      const rpc = { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction } as unknown as Connection;
+      vi.setSystemTime(new Date(1014 * 1000));
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, rpc);
+      await worker.tick();
+      expect(createSell).not.toHaveBeenCalled();
+      vi.setSystemTime(new Date(1015 * 1000));
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'checking_balance', plannedCount: 1, firstDueAt: 1015 });
+      wallets.setSell(1, 60, 3);
+      const restarted = createSellStore(dir);
+      const resumedWorker = createSellWorker(config, restarted, wallets, { buildSell: createSell }, rpc);
+      await resumedWorker.tick();
+      expect(createSell).toHaveBeenCalledOnce();
+      expect(sendRawTransaction).toHaveBeenCalledOnce();
+      await resumedWorker.tick();
+      await resumedWorker.tick();
+      expect(restarted.get(id)?.state).toBe('confirmed');
+      expect(restarted.steps(id)).toHaveLength(0);
+      expect(restarted.finalAttempts(id)).toMatchObject([{ amount: '100%', state: 'confirmed' }]);
+    } finally { vi.useRealTimers(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('holds 300 seconds then keeps ten sales 30 seconds apart across setting changes and restart', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-hold-'));
     try {
@@ -68,10 +113,8 @@ describe('durable auto-sells', () => {
       expect(sellDueAt(restarted.get(id)!, 900, 600, 10)).toBe(1570);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
-  it('uses integer raw units for PumpDev and rejects a millionfold debit', () => {
+  it('verifies exact raw token debits in simulation', () => {
     const raw = 5173204329288n;
-    expect(pumpDevRawAmount(raw)).toBe(5173204329288);
-    expect(pumpDevRawAmount(45195128939827n)).toBe(45195128939827);
     const mint = Keypair.generate().publicKey.toBase58();
     const owner = Keypair.generate().publicKey.toBase58();
     const entry = (amount: string) => ({ mint, owner, uiTokenAmount: { amount } });
@@ -80,7 +123,6 @@ describe('durable auto-sells', () => {
     expect(() => verifySimulatedDebit([], [], mint, owner, raw)).toThrow('balances unavailable');
     expect(() => verifySimulatedDebit([entry('10')], [], mint, owner, 10n, true)).not.toThrow();
     expect(() => verifySimulatedDebit([entry('10')], [], mint, owner, 10n)).toThrow('balances unavailable');
-    expect(() => pumpDevRawAmount(BigInt(Number.MAX_SAFE_INTEGER) + 1n)).toThrow('cannot be represented safely');
   });
 
   it('reads raw simulation balances from JSON-RPC and sends no transaction during simulation', async () => {
@@ -110,7 +152,7 @@ describe('durable auto-sells', () => {
       const job = store.list()[0];
       store.confirmedBuy(job.id, 1);
       const createSell = vi.fn(async (payload: Record<string, unknown>) => {
-        expect(payload.amount).toBe(25108404966571);
+        expect(payload.amountRaw).toBe(25108404966571n);
         return new VersionedTransaction(new TransactionMessage({ payerKey: wallet.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
       const send = vi.fn();
@@ -118,7 +160,7 @@ describe('durable auto-sells', () => {
       const account = (amount: string) => ({ mint, owner: wallet.publicKey.toBase58(), uiTokenAmount: { amount } });
       const simulator = { simulate: vi.fn(async () => ({ err: null, preTokenBalances: [account('150650429799426')], postTokenBalances: [account((150650429799426n - 45195128n).toString())] })) };
       const rpc = { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '150650429799426', decimals: 6 } } } } } }] })) } as unknown as Connection;
-      const worker = createRealSellWorker(config, store, wallets, { createSell }, rpc, sender, simulator);
+      const worker = createRealSellWorker(config, store, wallets, { buildSell: createSell }, rpc, sender, simulator);
       await worker.tick();
       expect(store.get(job.id)).toMatchObject({ state: 'submitted', sellSignature: expect.any(String) });
       expect(store.steps(job.id)).toHaveLength(1);
@@ -141,14 +183,14 @@ describe('durable auto-sells', () => {
       const id = store.list()[0].id;
       store.confirmedBuy(id, 1);
       const createSell = vi.fn(async () => {
-        if (createSell.mock.calls.length === 1) throw new Error('PumpDev unavailable');
+        if (createSell.mock.calls.length === 1) throw new Error('RPC unavailable');
         return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
       const balances = ['1000000', '666667', '0'];
       let reads = 0;
       const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: balances[reads++] ?? '0', decimals: 6 } } } } } }] }));
       const sendRawTransaction = vi.fn(async () => 'sent');
-      const worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => ({ meta: { err: null } })), sendRawTransaction } as unknown as Connection);
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => ({ meta: { err: null } })), sendRawTransaction } as unknown as Connection);
       for (let i = 0; i < 6; i++) await worker.tick();
       expect(store.get(id)?.state).toBe('confirmed');
       expect(store.steps(id).map(step => step.state)).toEqual(['skipped', 'confirmed']);
@@ -171,7 +213,7 @@ describe('durable auto-sells', () => {
       const id = store.list()[0].id;
       store.confirmedBuy(id, 1);
       const createSell = vi.fn();
-      const worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [] })) } as unknown as Connection);
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [] })) } as unknown as Connection);
       await worker.tick();
       expect(store.get(id)?.state).toBe('confirmed');
       expect(createSell).not.toHaveBeenCalled();
@@ -195,13 +237,103 @@ describe('durable auto-sells', () => {
       db.close();
       const createSell = vi.fn();
       const rpc = { getTransaction: vi.fn(async () => null), getSignatureStatuses: vi.fn(async () => ({ value: [null] })), isBlockhashValid: vi.fn(async () => ({ value: false })), sendRawTransaction: vi.fn() } as unknown as Connection;
-      const worker = createSellWorker(config, createSellStore(dir), { snapshot: () => ({ mode: 'single', jitoTipSol: 0.0001, wallets: [] }) }, { createSell }, rpc);
+      const worker = createSellWorker(config, createSellStore(dir), { snapshot: () => ({ mode: 'single', jitoTipSol: 0.0001, wallets: [] }) }, { buildSell: createSell }, rpc);
       await worker.tick();
       expect(store.get(id)).toMatchObject({ state: 'needs_review', signedTransaction: expect.any(Buffer) });
       expect(store.steps(id)[0].state).toBe('submitted');
       expect(createSell).not.toHaveBeenCalled();
       expect(rpc.sendRawTransaction).not.toHaveBeenCalled();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('archives an expired interval signature and retries only when the unsold balance is unchanged', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-interval-retry-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      store.confirmedBuy(id, 1);
+      expect(store.claim(id, { count: 3, durationSeconds: 3, percent: 100, firstDueAt: 1, targetAmountRaw: '1000000', tokenDecimals: 6 })).toBe(true);
+      const tx = new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [] }).compileToV0Message());
+      tx.sign([key]);
+      const old = bs58.encode(tx.signatures[0]);
+      expect(store.submitted(id, old, '0.333333', tx.serialize())).toBe(true);
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.prepare('UPDATE sell_jobs SET next_attempt_at = 0 WHERE id = ?').run(id);
+      db.close();
+      const rpc = { getTransaction: vi.fn(async () => null), getSignatureStatuses: vi.fn(async () => ({ value: [null] })), isBlockhashValid: vi.fn(async () => ({ value: false })), getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '1000000', decimals: 6 } } } } } }] })) } as unknown as Connection;
+      const createSell = vi.fn();
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, rpc);
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'scheduled', completedCount: 0, sellSignature: null, signedTransaction: null });
+      expect(store.steps(id)).toHaveLength(0);
+      expect(store.intervalAttempts(id)).toMatchObject([{ stepIndex: 0, signature: old, state: 'expired' }]);
+      expect(createSell).not.toHaveBeenCalled();
+      expect(createSellStore(dir).intervalAttempts(id)).toHaveLength(1);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not replace an expired interval when the balance changed', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-interval-changed-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      store.confirmedBuy(id, 1);
+      store.claim(id, { count: 3, durationSeconds: 3, percent: 100, firstDueAt: 1, targetAmountRaw: '1000000', tokenDecimals: 6 });
+      const tx = new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [] }).compileToV0Message());
+      tx.sign([key]);
+      store.submitted(id, bs58.encode(tx.signatures[0]), '0.333333', tx.serialize());
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.prepare('UPDATE sell_jobs SET next_attempt_at = 0 WHERE id = ?').run(id);
+      db.close();
+      const rpc = { getTransaction: vi.fn(async () => null), getSignatureStatuses: vi.fn(async () => ({ value: [null] })), isBlockhashValid: vi.fn(async () => ({ value: false })), getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '999999', decimals: 6 } } } } } }] })) } as unknown as Connection;
+      await createSellWorker(config, store, wallets, { createSell: vi.fn() }, rpc).tick();
+      expect(store.get(id)?.state).toBe('needs_review');
+      expect(store.intervalAttempts(id)).toHaveLength(0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('retries a temporary trade API failure in the same interval slot', async () => {
+    vi.useFakeTimers();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-interval-network-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const key = Keypair.generate();
+      const mint = Keypair.generate().publicKey.toBase58();
+      wallets.add(bs58.encode(key.secretKey), 0.1);
+      wallets.setSell(1, 3, 3);
+      const store = createSellStore(dir);
+      store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
+      const id = store.list()[0].id;
+      store.confirmedBuy(id, 1);
+      const createSell = vi.fn(async () => {
+        if (createSell.mock.calls.length === 1) throw new Error('fetch failed');
+        return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
+      });
+      const rpc = { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '1000000', decimals: 6 } } } } } }] })), sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection;
+      vi.setSystemTime(new Date(10_000));
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, rpc);
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'scheduled', completedCount: 0 });
+      expect(store.steps(id)).toHaveLength(0);
+      vi.setSystemTime(new Date(15_000));
+      await worker.tick();
+      expect(store.get(id)).toMatchObject({ state: 'submitted', completedCount: 0 });
+      expect(createSell).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
   it('finishes a queued liquidation without trading when its tracked mint has zero balance', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-clear-empty-'));
@@ -216,7 +348,7 @@ describe('durable auto-sells', () => {
       store.create('launch', mint, [{ walletPublicKey: key.publicKey.toBase58(), buySignature: 'buy', sellPercent: 100 }]);
       expect(wallets.clearSell(1)).toEqual([mint]);
       const createSell = vi.fn();
-      const worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [] })) } as unknown as Connection);
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, { getParsedTokenAccountsByOwner: vi.fn(async () => ({ value: [] })) } as unknown as Connection);
       await worker.tick();
       expect(store.list().find(job => job.isLiquidation)?.state).toBe('confirmed');
       expect(createSell).not.toHaveBeenCalled();
@@ -245,17 +377,17 @@ describe('durable auto-sells', () => {
       const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: balanceReads++ === 0 ? '1000000' : '0', decimals: 6 } } } } } }] }));
       const getTransaction = vi.fn(async (signature: string) => signature === 'old-sig' && !oldConfirmed ? null : { meta: { err: null } });
       const createSell = vi.fn(async (payload: Record<string, unknown>) => {
-        expect(payload).toMatchObject({ mint, action: 'sell', amount: '100%' });
+        expect(payload).toMatchObject({ mint, amountRaw: 1000000n });
         return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
-      let worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
+      let worker = createSellWorker(config, store, wallets, { buildSell: createSell }, { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
       await worker.tick();
       await worker.tick();
       expect(createSell).not.toHaveBeenCalled();
       oldConfirmed = true;
       await worker.tick();
       expect(store.get(oldId)?.state).toBe('cancelled');
-      worker = createSellWorker(config, createSellStore(dir), wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
+      worker = createSellWorker(config, createSellStore(dir), wallets, { buildSell: createSell }, { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
       await worker.tick();
       expect(store.get(liquidation.id)).toMatchObject({ state: 'submitted', isLiquidation: 1 });
       expect(wallets.clearSell(1)).toEqual([]);
@@ -297,7 +429,7 @@ describe('durable auto-sells', () => {
       db.prepare("UPDATE sell_jobs SET state = 'submitted', planned_count = 3, completed_count = 3, cleanup_attempted = 1, sell_signature = 'cleanup-sig' WHERE id = ?").run(id);
       db.close();
       const createSell = vi.fn();
-      const worker = createSellWorker(config, store, { snapshot: () => ({ mode: 'single', jitoTipSol: 0.03, wallets: [] }) }, { createSell }, { getTransaction: vi.fn(async () => ({ meta: { err: { InstructionError: [0, 'Custom'] } } })) } as unknown as Connection);
+      const worker = createSellWorker(config, store, { snapshot: () => ({ mode: 'single', jitoTipSol: 0.03, wallets: [] }) }, { buildSell: createSell }, { getTransaction: vi.fn(async () => ({ meta: { err: { InstructionError: [0, 'Custom'] } } })) } as unknown as Connection);
       await worker.tick();
       expect(store.get(id)).toMatchObject({ state: 'checking_balance', cleanupAttempted: 0 });
       await worker.tick();
@@ -319,7 +451,7 @@ describe('durable auto-sells', () => {
       store.confirmedBuy(id, 1);
       const amounts: unknown[] = [];
       const createSell = vi.fn(async (payload: Record<string, unknown>) => {
-        amounts.push(payload.amount);
+        amounts.push(payload.amountRaw);
         return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
       let reads = 0;
@@ -328,13 +460,13 @@ describe('durable auto-sells', () => {
       const getTransaction = vi.fn(async () => amounts.length === 3 && !cleanupConfirmed ? null : { meta: { err: null } });
       const sendRawTransaction = vi.fn(async () => { if (amounts.length === 3) throw new Error('RPC timeout'); return 'sent'; });
       const rpc = { getParsedTokenAccountsByOwner, getTransaction, sendRawTransaction } as unknown as Connection;
-      let worker = createSellWorker(config, store, wallets, { createSell }, rpc);
+      let worker = createSellWorker(config, store, wallets, { buildSell: createSell }, rpc);
       for (let step = 0; step < 2; step++) { await worker.tick(); await worker.tick(); }
       expect(store.get(id)).toMatchObject({ state: 'checking_balance', completedCount: 2 });
       await worker.tick();
       expect(store.get(id)).toMatchObject({ state: 'submitted', cleanupAttempted: 1 });
-      expect(amounts).toEqual([333333, 333333, '100%']);
-      worker = createSellWorker(config, createSellStore(dir), wallets, { createSell }, rpc);
+      expect(amounts).toEqual([333333n, 333333n, 10n]);
+      worker = createSellWorker(config, createSellStore(dir), wallets, { buildSell: createSell }, rpc);
       await worker.tick();
       expect(store.get(id)?.state).toBe('submitted');
       expect(createSell).toHaveBeenCalledTimes(3);
@@ -367,7 +499,7 @@ describe('durable auto-sells', () => {
       let tokenBalance = '10';
       const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: tokenBalance, decimals: 6 } } } } } }] }));
       const createSell = vi.fn(async () => new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize());
-      const worker = createSellWorker(config, store, wallets, { createSell }, { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => ({ meta: { err: null } })), sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => ({ meta: { err: null } })), sendRawTransaction: vi.fn(async () => 'sent') } as unknown as Connection);
       await worker.tick();
       await worker.tick();
       await worker.tick();
@@ -412,7 +544,7 @@ describe('durable auto-sells', () => {
         return { err: null, preTokenBalances: [entry('30')], postTokenBalances: [entry('0')] };
       }) };
       const rpc = { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => ({ meta: { err: null } })) } as unknown as Connection;
-      const worker = createRealSellWorker(config, store, wallets, { createSell }, rpc, sender, simulator);
+      const worker = createRealSellWorker(config, store, wallets, { buildSell: createSell }, rpc, sender, simulator);
       await worker.tick();
       expect(store.get(id)).toMatchObject({ state: 'checking_balance', cleanupAttempted: 0 });
       expect(store.finalAttempts(id)).toHaveLength(0);
@@ -458,12 +590,12 @@ describe('durable auto-sells', () => {
       const sender: SenderClient = { async prepare(tx, signers) { tx.sign(signers); return { signed: tx.serialize(), signature: bs58.encode(tx.signatures[0]) }; }, send: vi.fn() };
       const simulator = { simulate: vi.fn(async () => { const raw = reads === 1 ? '10' : '8'; const entry = (amount: string) => ({ mint, owner: key.publicKey.toBase58(), uiTokenAmount: { amount } }); return { err: null, preTokenBalances: [entry(raw)], postTokenBalances: [entry('0')] }; }) };
       const rpc = { getParsedTokenAccountsByOwner, getTransaction: vi.fn(async () => null), getSignatureStatuses: vi.fn(async () => ({ value: [null] })), isBlockhashValid: vi.fn(async () => ({ value: false })) } as unknown as Connection;
-      let worker = createRealSellWorker(config, store, wallets, { createSell }, rpc, sender, simulator);
+      let worker = createRealSellWorker(config, store, wallets, { buildSell: createSell }, rpc, sender, simulator);
       await worker.tick();
       const oldSignature = store.get(id)?.sellSignature;
       expect(store.finalAttempts(id)).toHaveLength(1);
       vi.setSystemTime(new Date(Date.now() + 10000));
-      worker = createRealSellWorker(config, createSellStore(dir), wallets, { createSell }, rpc, sender, simulator);
+      worker = createRealSellWorker(config, createSellStore(dir), wallets, { buildSell: createSell }, rpc, sender, simulator);
       await worker.tick();
       expect(store.get(id)?.state).toBe('checking_balance');
       expect(store.finalAttempts(id)[0]).toMatchObject({ signature: oldSignature, state: 'unresolved' });
@@ -522,7 +654,7 @@ describe('durable auto-sells', () => {
       const id = store.list()[0].id;
       store.confirmedBuy(id, Math.floor(start.getTime() / 1000) - 30);
       const createSell = vi.fn(async (payload: Record<string, unknown>) => {
-        expect(payload).toMatchObject({ action: 'sell', denominatedInSol: 'false' });
+        expect(payload).toMatchObject({ mint, amountRaw: expect.any(BigInt) });
         return new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
       let tokenBalance = '1000000002';
@@ -532,11 +664,11 @@ describe('durable auto-sells', () => {
       let sends = 0;
       const sendRawTransaction = vi.fn(async () => { if (++sends === 1) throw new Error('RPC timeout'); return 'sent'; });
       const rpc = { getTransaction, getParsedTokenAccountsByOwner, sendRawTransaction } as unknown as Connection;
-      let worker = createSellWorker(config, store, wallets, { createSell }, rpc);
+      let worker = createSellWorker(config, store, wallets, { buildSell: createSell }, rpc);
       await worker.tick();
       expect(store.get(id)).toMatchObject({ state: 'submitted', plannedCount: 4, targetAmountRaw: '1000000002' });
       expect(store.steps(id)).toHaveLength(1);
-      worker = createSellWorker(config, createSellStore(dir), wallets, { createSell }, rpc);
+      worker = createSellWorker(config, createSellStore(dir), wallets, { buildSell: createSell }, rpc);
       await worker.tick();
       expect(store.get(id)?.state).toBe('submitted');
       expect(createSell).toHaveBeenCalledOnce();
@@ -598,11 +730,11 @@ describe('durable auto-sells', () => {
       expect(store.list()).toHaveLength(1);
       const recoveredStore = createSellStore(dir);
       const sellTx = new VersionedTransaction(new TransactionMessage({ payerKey: key.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: key.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message());
-      const createSell = vi.fn(async (payload: Record<string, unknown>) => { expect(payload).toMatchObject({ action: 'sell', amount: 333333, denominatedInSol: 'false', mint }); return sellTx.serialize(); });
+      const createSell = vi.fn(async (payload: Record<string, unknown>) => { expect(payload).toMatchObject({ amountRaw: 333333n, mint }); return sellTx.serialize(); });
       const getTransaction = vi.fn(async (signature: string) => signature === 'buy-sig' ? { meta: { err: null }, blockTime: Math.floor(Date.now() / 1000) - 60 } : { meta: { err: null } });
       const sendRawTransaction = vi.fn(async () => 'sell-sig');
       const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '1000000', decimals: 6 } } } } } }] }));
-      const worker = createSellWorker(config, recoveredStore, wallets, { createSell }, { getTransaction, sendRawTransaction, getParsedTokenAccountsByOwner } as unknown as Connection);
+      const worker = createSellWorker(config, recoveredStore, wallets, { buildSell: createSell }, { getTransaction, sendRawTransaction, getParsedTokenAccountsByOwner } as unknown as Connection);
       await worker.tick();
       expect(store.list()[0].state).toBe('scheduled');
       await worker.tick();
@@ -656,7 +788,7 @@ describe('durable auto-sells', () => {
         return new VersionedTransaction(new TransactionMessage({ payerKey: payer, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: payer, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
       });
       const getParsedTokenAccountsByOwner = vi.fn(async () => ({ value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '1000000', decimals: 6 } } } } } }] }));
-      const worker = createSellWorker(config, store, wallets, { createSell }, { getTransaction: vi.fn(async () => null), sendRawTransaction: vi.fn(async () => 'sig'), getParsedTokenAccountsByOwner } as unknown as Connection);
+      const worker = createSellWorker(config, store, wallets, { buildSell: createSell }, { getTransaction: vi.fn(async () => null), sendRawTransaction: vi.fn(async () => 'sig'), getParsedTokenAccountsByOwner } as unknown as Connection);
       await worker.tick();
       await worker.tick();
       expect(createSell).toHaveBeenCalledTimes(2);

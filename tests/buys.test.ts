@@ -22,6 +22,47 @@ function createBuyWorker(...args: Parameters<typeof createRealBuyWorker>) {
 }
 
 describe('durable delayed buys', () => {
+  it('starts zero-delay overflow buyers only after create confirms, one job at a time', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-overflow-buys-'));
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const wallets = createWalletStore(config);
+      const keys = Array.from({ length: 3 }, () => Keypair.generate());
+      for (const key of keys) wallets.add(bs58.encode(key.secretKey), 0.1);
+      const mint = Keypair.generate().publicKey.toBase58();
+      const intents = keys.slice(1).map(key => ({ walletPublicKey: key.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 0, sellPercent: 100 }));
+      createIdempotencyStore(dir).reserveSubmission({ key: 'overflow', requestHash: 'hash', mint, signatures: ['create-sig', 'bundle-buy'], metadataUri: 'uri', buyAmountSol: 0.1 }, [], intents);
+      const store = createBuyStore(dir);
+      let createConfirmed = false;
+      const getTransaction = vi.fn(async (signature: string) => signature === 'create-sig' && createConfirmed ? { meta: { err: null }, blockTime: 1 } : null);
+      const createTrade = vi.fn(async (payload: Record<string, unknown>) => {
+        const payer = new PublicKey(payload.publicKey as string);
+        return new VersionedTransaction(new TransactionMessage({ payerKey: payer, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: payer, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message()).serialize();
+      });
+      const sendRawTransaction = vi.fn(async () => 'sent');
+      const rpc = { getTransaction, sendRawTransaction } as unknown as Connection;
+      const sells = createSellStore(dir);
+      let worker = createBuyWorker(config, store, wallets, { buildBuy: createTrade }, sells, rpc);
+      await worker.tick();
+      await worker.tick();
+      expect(createTrade).not.toHaveBeenCalled();
+      expect(store.list().map(job => job.state)).toEqual(['awaiting_create', 'awaiting_create']);
+      createConfirmed = true;
+      await worker.tick();
+      await worker.tick();
+      expect(store.list().map(job => job.state)).toEqual(['scheduled', 'scheduled']);
+      await worker.tick();
+      expect(createTrade).toHaveBeenCalledOnce();
+      await worker.tick();
+      expect(createTrade).toHaveBeenCalledTimes(2);
+      expect(sendRawTransaction).toHaveBeenCalledTimes(2);
+      expect(store.list().map(job => job.state)).toEqual(['submitted', 'submitted']);
+      worker = createBuyWorker(config, createBuyStore(dir), wallets, { buildBuy: createTrade }, sells, rpc);
+      await worker.tick();
+      await worker.tick();
+      expect(createTrade).toHaveBeenCalledTimes(2);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('schedules each wallet from confirmed creation, signs once, and creates a sell job after buy confirmation', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-buy-test-'));
     try {
@@ -46,14 +87,14 @@ describe('durable delayed buys', () => {
       const secondJob = () => store.list().find(job => job.walletPublicKey === second.publicKey.toBase58())!;
       const tx = new VersionedTransaction(new TransactionMessage({ payerKey: first.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(), instructions: [SystemProgram.transfer({ fromPubkey: first.publicKey, toPubkey: new PublicKey(mint), lamports: 1 })] }).compileToV0Message());
       const createTrade = vi.fn(async (payload: Record<string, unknown>) => {
-        expect(payload).toMatchObject({ action: 'buy', mint, amount: 0.1, denominatedInSol: 'true' });
+        expect(payload).toMatchObject({ mint, amountSol: 0.1 });
         return tx.serialize();
       });
       let buyLanded = false;
       const getTransaction = vi.fn(async (signature: string) => signature === 'create-sig' ? { meta: { err: null }, blockTime: Math.floor(Date.now() / 1000) - 5 } : buyLanded ? { meta: { err: null } } : null);
       const sendRawTransaction = vi.fn(async () => 'buy-sig');
       const sells = createSellStore(dir);
-      const worker = createBuyWorker(config, createBuyStore(dir), wallets, { createTrade }, sells, { getTransaction, sendRawTransaction } as unknown as Connection);
+      const worker = createBuyWorker(config, createBuyStore(dir), wallets, { buildBuy: createTrade }, sells, { getTransaction, sendRawTransaction } as unknown as Connection);
       await worker.tick();
       await worker.tick();
       expect(store.list().map(job => job.state)).toEqual(['scheduled', 'scheduled']);
@@ -70,7 +111,7 @@ describe('durable delayed buys', () => {
       await worker.tick();
       expect(firstJob().state).toBe('confirmed');
       expect(sells.list()).toMatchObject([{ buySignature: firstJob().buySignature }]);
-      const restarted = createBuyWorker(config, createBuyStore(dir), wallets, { createTrade }, sells, { getTransaction, sendRawTransaction } as unknown as Connection);
+      const restarted = createBuyWorker(config, createBuyStore(dir), wallets, { buildBuy: createTrade }, sells, { getTransaction, sendRawTransaction } as unknown as Connection);
       await restarted.tick();
       expect(createTrade).toHaveBeenCalledOnce();
       expect(sells.list()).toHaveLength(1);
@@ -106,11 +147,11 @@ describe('durable delayed buys', () => {
       const sendRawTransaction = vi.fn(async () => { throw new Error('RPC timeout'); });
       const rpc = { getTransaction, sendRawTransaction } as unknown as Connection;
       const store = createBuyStore(dir);
-      const worker = createBuyWorker(config, store, wallets, { createTrade }, createSellStore(dir), rpc);
+      const worker = createBuyWorker(config, store, wallets, { buildBuy: createTrade }, createSellStore(dir), rpc);
       await worker.tick();
       await worker.tick();
       expect(store.list()[0]).toMatchObject({ state: 'submitted', buySignature: expect.any(String), signedTransaction: expect.any(Buffer) });
-      const restarted = createBuyWorker(config, createBuyStore(dir), wallets, { createTrade }, createSellStore(dir), rpc);
+      const restarted = createBuyWorker(config, createBuyStore(dir), wallets, { buildBuy: createTrade }, createSellStore(dir), rpc);
       await restarted.tick();
       expect(createTrade).toHaveBeenCalledOnce();
       expect(store.list()[0].state).toBe('submitted');
@@ -130,7 +171,7 @@ describe('durable delayed buys', () => {
       const rpc = { getTransaction: vi.fn(async (signature: string) => signature === 'create' ? { meta: { err: null }, blockTime: 1 } : null), getSignatureStatuses: vi.fn(async () => ({ value: [null] })), isBlockhashValid: vi.fn(async () => ({ value: false })), sendRawTransaction: vi.fn(async () => 'sig') } as unknown as Connection;
       const store = createBuyStore(dir);
       const sells = createSellStore(dir);
-      const worker = createBuyWorker(config, store, wallets, { createTrade }, sells, rpc);
+      const worker = createBuyWorker(config, store, wallets, { buildBuy: createTrade }, sells, rpc);
       await worker.tick();
       await worker.tick();
       const db = new Database(path.join(dir, 'deployer.sqlite'));

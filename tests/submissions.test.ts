@@ -39,4 +39,20 @@ describe('submission persistence', () => {
       check.close();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
+  it('keeps a reused request key from colliding with an older sell job for the same wallet', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-key-reuse-'));
+    try {
+      const store = createIdempotencyStore(dir);
+      const db = new Database(path.join(dir, 'deployer.sqlite'));
+      db.prepare('INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature) VALUES (?, ?, ?, ?)').run('reused', 'old-mint', 'wallet', 'old-buy');
+      db.close();
+      store.reserveSubmission({ key: 'reused', requestHash: 'new-hash', mint: 'new-mint', signatures: ['new-create-buy'], metadataUri: 'uri', buyAmountSol: 0.1 }, [{ walletPublicKey: 'wallet', buySignature: 'new-create-buy', sellPercent: 100 }]);
+      const check = new Database(path.join(dir, 'deployer.sqlite'));
+      expect(check.prepare('SELECT idempotency_key, mint, buy_signature FROM sell_jobs ORDER BY id').all()).toEqual([
+        { idempotency_key: 'reused', mint: 'old-mint', buy_signature: 'old-buy' },
+        { idempotency_key: 'reused:new-mint', mint: 'new-mint', buy_signature: 'new-create-buy' }
+      ]);
+      check.close();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
 });

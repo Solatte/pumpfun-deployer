@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { Connection, PublicKey, VersionedTransaction } from '@solana/web3.js';
 import type { Config } from './config.js';
 import type { LaunchWallet, WalletStore } from './wallets.js';
-import type { PumpDevClient } from './pumpdev.js';
+import type { TradeBuilder } from './pump-trades.js';
 import { createHeliusSender, type SenderClient } from './helius-sender.js';
 
 export type SellJob = { id: number; idempotencyKey: string; mint: string; walletPublicKey: string; buySignature: string; buyConfirmedAt: number | null; state: string; sellSignature: string | null; signedTransaction: Buffer | null; claimedAt: number; nextAttemptAt: number; error: string | null; completedCount: number; plannedCount: number | null; plannedDurationSeconds: number | null; plannedPercent: number | null; firstDueAt: number | null; targetAmountRaw: string | null; tokenDecimals: number | null; cleanupAttempted: 0 | 1; cancelAfterConfirmation: 0 | 1; isLiquidation: 0 | 1; sellStrategy: 1 | 2 };
@@ -15,7 +15,7 @@ export const SELL_JOBS_SCHEMA = "CREATE TABLE IF NOT EXISTS sell_jobs (id INTEGE
 
 export function sellDueAt(job: SellJob, walletStartDelaySeconds: number, walletDurationSeconds: number, walletCount = 1): number | null {
   if (job.buyConfirmedAt === null) return null;
-  if (job.plannedCount === null || job.firstDueAt === null) return job.buyConfirmedAt + walletStartDelaySeconds;
+  if (job.plannedCount === null || job.firstDueAt === null) return job.buyConfirmedAt + walletStartDelaySeconds + (job.sellStrategy === 2 && walletCount === 1 ? walletDurationSeconds : 0);
   return job.firstDueAt + job.plannedDurationSeconds! * Math.min(job.completedCount, job.plannedCount - 1) / job.plannedCount;
 }
 
@@ -30,13 +30,6 @@ export function stepAmountRaw(job: SellJob): bigint {
   const raw = job.completedCount === 0 ? first : BigInt(job.completedCount) === count - 1n ? target - first - middle * (count - 2n) : middle;
   if (raw <= 0n) throw new Error('Scheduled sell amount is too small');
   return raw;
-}
-
-export function pumpDevRawAmount(raw: bigint): number {
-  if (raw <= 0n || raw > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new SellValidationError(`Planned ${raw} raw tokens cannot be represented safely`);
-  }
-  return Number(raw);
 }
 
 function decimalAmount(raw: bigint, decimals: number): string {
@@ -95,6 +88,7 @@ export function createSellStore(dataDir: string) {
   db.exec("UPDATE sell_jobs SET planned_count = 1, planned_duration_seconds = 0, first_due_at = COALESCE(buy_confirmed_at, 0) WHERE state = 'submitted' AND planned_count IS NULL");
   db.exec('CREATE TABLE IF NOT EXISTS sell_steps (job_id INTEGER NOT NULL, step_index INTEGER NOT NULL, amount TEXT NOT NULL, signature TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(job_id, step_index))');
   db.exec('CREATE TABLE IF NOT EXISTS sell_final_attempts (attempt_id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, step_index INTEGER NOT NULL, amount TEXT NOT NULL, signature TEXT NOT NULL, state TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, UNIQUE(job_id, signature))');
+  db.exec('CREATE TABLE IF NOT EXISTS sell_interval_attempts (attempt_id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, step_index INTEGER NOT NULL, amount TEXT NOT NULL, signature TEXT NOT NULL, signed_transaction BLOB NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(job_id, signature))');
   const fields = 'id, idempotency_key AS idempotencyKey, mint, wallet_public_key AS walletPublicKey, buy_signature AS buySignature, buy_confirmed_at AS buyConfirmedAt, state, sell_signature AS sellSignature, signed_transaction AS signedTransaction, claimed_at AS claimedAt, next_attempt_at AS nextAttemptAt, error, completed_count AS completedCount, planned_count AS plannedCount, planned_duration_seconds AS plannedDurationSeconds, planned_percent AS plannedPercent, first_due_at AS firstDueAt, target_amount_raw AS targetAmountRaw, token_decimals AS tokenDecimals, cleanup_attempted AS cleanupAttempted, cancel_after_confirmation AS cancelAfterConfirmation, is_liquidation AS isLiquidation, sell_strategy AS sellStrategy';
   const get = db.prepare(`SELECT ${fields} FROM sell_jobs WHERE id = ?`);
   return {
@@ -106,6 +100,7 @@ export function createSellStore(dataDir: string) {
     list() { return db.prepare(`SELECT ${fields} FROM sell_jobs ORDER BY id DESC`).all() as SellJob[]; },
     steps(id: number) { return db.prepare('SELECT step_index AS stepIndex, amount, signature, state FROM sell_steps WHERE job_id = ? ORDER BY step_index').all(id) as SellStep[]; },
     finalAttempts(id: number) { return db.prepare('SELECT attempt_id AS attemptId, step_index AS stepIndex, amount, signature, state, error, created_at AS createdAt FROM sell_final_attempts WHERE job_id = ? ORDER BY attempt_id').all(id) as FinalSellAttempt[]; },
+    intervalAttempts(id: number) { return db.prepare('SELECT attempt_id AS attemptId, step_index AS stepIndex, amount, signature, state, created_at AS createdAt FROM sell_interval_attempts WHERE job_id = ? ORDER BY attempt_id').all(id) as Omit<FinalSellAttempt, 'error'>[]; },
     active() { return db.prepare(`SELECT ${fields} FROM sell_jobs WHERE state IN ('awaiting_buy', 'scheduled', 'building', 'submitted', 'checking_balance', 'cleanup_building', 'verifying_balance', 'liquidation_check') ORDER BY id`).all() as SellJob[]; },
     unresolvedForMint(walletPublicKey: string, mint: string, exceptId: number) { return !!db.prepare("SELECT 1 FROM sell_jobs WHERE wallet_public_key = ? AND mint = ? AND id <> ? AND state IN ('submitted', 'cleanup_building')").get(walletPublicKey, mint, exceptId); },
     confirmedBuy(id: number, timestamp: number) { db.prepare("UPDATE sell_jobs SET state = 'scheduled', buy_confirmed_at = ? WHERE id = ? AND state = 'awaiting_buy'").run(timestamp, id); },
@@ -113,6 +108,9 @@ export function createSellStore(dataDir: string) {
     finishEmptyFinal(id: number, state: string) { db.prepare("UPDATE sell_jobs SET state = 'confirmed', error = NULL WHERE id = ? AND state = ? AND cleanup_attempted = 0").run(id, state); },
     claim(id: number, plan?: { count: number; durationSeconds: number; percent: number; firstDueAt: number; targetAmountRaw: string; tokenDecimals: number }) {
       return db.prepare("UPDATE sell_jobs SET state = 'building', claimed_at = ?, planned_count = COALESCE(planned_count, ?), planned_duration_seconds = COALESCE(planned_duration_seconds, ?), planned_percent = COALESCE(planned_percent, ?), first_due_at = COALESCE(first_due_at, ?), target_amount_raw = COALESCE(target_amount_raw, ?), token_decimals = COALESCE(token_decimals, ?) WHERE id = ? AND state = 'scheduled'").run(Date.now(), plan?.count ?? null, plan?.durationSeconds ?? null, plan?.percent ?? null, plan?.firstDueAt ?? null, plan?.targetAmountRaw ?? null, plan?.tokenDecimals ?? null, id).changes === 1;
+    },
+    startSingleFinal(id: number, dueAt: number, durationSeconds: number) {
+      return db.prepare("UPDATE sell_jobs SET state = 'checking_balance', planned_count = 1, planned_duration_seconds = ?, planned_percent = 100, first_due_at = ?, next_attempt_at = 0, error = NULL WHERE id = ? AND state = 'scheduled' AND planned_count IS NULL AND sell_strategy = 2").run(durationSeconds, dueAt, id).changes === 1;
     },
     claimCleanup(id: number) { return db.prepare("UPDATE sell_jobs SET state = 'cleanup_building', cleanup_attempted = 1, sell_signature = NULL, signed_transaction = NULL, claimed_at = ? WHERE id = ? AND state IN ('checking_balance', 'liquidation_check') AND cleanup_attempted = 0 AND cancel_after_confirmation = 0").run(Date.now(), id).changes === 1; },
     retry(id: number, nextAttemptAt: number, error: string) { db.prepare("UPDATE sell_jobs SET state = 'scheduled', next_attempt_at = ?, error = ? WHERE id = ? AND state = 'building'").run(nextAttemptAt, error, id); },
@@ -133,6 +131,18 @@ export function createSellStore(dataDir: string) {
       })();
     },
     postponeRebroadcast(id: number) { db.prepare("UPDATE sell_jobs SET next_attempt_at = ? WHERE id = ? AND state = 'submitted'").run(Date.now() + 10000, id); },
+    retryExpiredInterval(id: number, signature: string) {
+      return db.transaction(() => {
+        const job = get.get(id) as SellJob | undefined;
+        if (job?.state !== 'submitted' || job.sellStrategy !== 2 || job.cleanupAttempted || job.cancelAfterConfirmation || job.sellSignature !== signature || !job.signedTransaction) return false;
+        const step = db.prepare("SELECT amount, state FROM sell_steps WHERE job_id = ? AND step_index = ? AND signature = ?").get(id, job.completedCount, signature) as { amount: string; state: string } | undefined;
+        if (step?.state !== 'submitted') return false;
+        db.prepare("INSERT INTO sell_interval_attempts (job_id, step_index, amount, signature, signed_transaction, state, created_at) VALUES (?, ?, ?, ?, ?, 'expired', ?)").run(id, job.completedCount, step.amount, signature, job.signedTransaction, Date.now());
+        db.prepare('DELETE FROM sell_steps WHERE job_id = ? AND step_index = ? AND signature = ?').run(id, job.completedCount, signature);
+        db.prepare("UPDATE sell_jobs SET state = 'scheduled', sell_signature = NULL, signed_transaction = NULL, claimed_at = 0, next_attempt_at = ?, error = 'Expired sell signature absent on RPC; retrying unchanged balance' WHERE id = ? AND state = 'submitted'").run(Date.now() + 5000, id);
+        return true;
+      })();
+    },
     confirmStep(id: number) {
       db.transaction(() => {
         const job = get.get(id) as SellJob | undefined;
@@ -191,7 +201,7 @@ export function createSellStore(dataDir: string) {
 export type SellStore = ReturnType<typeof createSellStore>;
 export type SellRpc = Pick<Connection, 'getTransaction' | 'getSignatureStatuses' | 'isBlockhashValid' | 'getParsedTokenAccountsByOwner'>;
 
-export function createSellWorker(config: Config, store: SellStore, wallets: Pick<WalletStore, 'snapshot'>, pumpdev: Pick<PumpDevClient, 'createSell'>, rpc: SellRpc = new Connection(config.RPC_URL, config.CONFIRMATION), sender: SenderClient = createHeliusSender(config), simulator: SellSimulation = createSellSimulator(config)) {
+export function createSellWorker(config: Config, store: SellStore, wallets: Pick<WalletStore, 'snapshot'>, trades: Pick<TradeBuilder, 'buildSell'>, rpc: SellRpc = new Connection(config.RPC_URL, config.CONFIRMATION), sender: SenderClient = createHeliusSender(config), simulator: SellSimulation = createSellSimulator(config)) {
   let running = false;
   let cursor = 0;
   let backoffUntil = 0;
@@ -202,7 +212,7 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
     return positive[0] ? { raw: BigInt(positive[0].amount), decimals: positive[0].decimals } : { raw: 0n, decimals: 0 };
   };
   const submit = async (job: SellJob, wallet: LaunchWallet, amount: string | number, expectedRaw: bigint, simulate: boolean) => {
-    const bytes = await pumpdev.createSell({ publicKey: wallet.publicKey, action: 'sell', mint: job.mint, amount, denominatedInSol: 'false', slippage: config.SLIPPAGE, priorityFee: config.PRIORITY_FEE });
+    const bytes = await trades.buildSell({ publicKey: wallet.publicKey, mint: job.mint, amountRaw: expectedRaw });
     const tx = VersionedTransaction.deserialize(bytes);
     const required = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures).map(key => key.toBase58());
     if (required.length !== 1 || required[0] !== wallet.publicKey || !tx.message.staticAccountKeys.some(key => key.toBase58() === job.mint)) throw new Error('Sell transaction does not match wallet and mint');
@@ -232,7 +242,7 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
       cursor = current.id;
       try {
         if (current.state === 'submitted') {
-          const tx = await rpc.getTransaction(current.sellSignature!, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+          const tx = await rpc.getTransaction(current.sellSignature!, { commitment: 'confirmed', maxSupportedTransactionVersion: 1 });
           if (tx?.meta?.err === null) store.confirmStep(current.id);
           else if (tx?.meta?.err) store.failSubmitted(current.id, current.sellSignature!, 'Sell transaction failed on chain');
           else if (Date.now() >= current.nextAttemptAt && current.signedTransaction) {
@@ -241,6 +251,16 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
             if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized') { store.confirmStep(current.id); return; }
             const blockhash = VersionedTransaction.deserialize(current.signedTransaction).message.recentBlockhash;
             if (!(await rpc.isBlockhashValid(blockhash, { commitment: 'confirmed' })).value) {
+              if (!status && current.sellStrategy === 2 && !current.cleanupAttempted && !current.cancelAfterConfirmation && current.plannedCount && current.targetAmountRaw) {
+                const wallet = wallets.snapshot().wallets.find(item => item.publicKey === current.walletPublicKey);
+                if (wallet) {
+                  const remaining = await balance(wallet, current.mint);
+                  const confirmedSteps = store.steps(current.id).filter(step => step.state === 'confirmed').length;
+                  const target = BigInt(current.targetAmountRaw);
+                  const expected = target - BigInt(confirmedSteps) * (target / BigInt(current.plannedCount));
+                  if (remaining.raw === expected && store.retryExpiredInterval(current.id, current.sellSignature!)) return;
+                }
+              }
               store.failSubmitted(current.id, current.sellSignature!, 'Sell blockhash expired without confirmed status', true);
               return;
             }
@@ -258,7 +278,7 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
         if (!wallet) { store.finish(current.id, 'cancelled', 'Wallet removed'); return; }
         if (current.state === 'building' || current.state === 'cleanup_building') return;
         if (current.state === 'awaiting_buy') {
-          const buy = await rpc.getTransaction(current.buySignature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+          const buy = await rpc.getTransaction(current.buySignature, { commitment: 'confirmed', maxSupportedTransactionVersion: 1 });
           if (buy?.meta?.err) store.finish(current.id, 'cancelled', 'Buy failed on chain');
           else if (buy?.meta?.err === null) store.confirmedBuy(current.id, buy.blockTime ?? Math.floor(Date.now() / 1000));
           return;
@@ -290,6 +310,10 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
         }
         const dueAt = sellDueAt(current, wallet.sellStartDelaySeconds, wallet.sellDurationSeconds, wallet.sellCount);
         if (current.state !== 'scheduled' || dueAt === null || Date.now() < dueAt * 1000 || Date.now() < current.nextAttemptAt) return;
+        if (current.sellStrategy === 2 && current.plannedCount === null && wallet.sellCount === 1) {
+          store.startSingleFinal(current.id, dueAt, wallet.sellDurationSeconds);
+          return;
+        }
         let plan: Parameters<SellStore['claim']>[1];
         if (current.plannedCount === null) {
           const starting = await balance(wallet, current.mint);
@@ -302,12 +326,14 @@ export function createSellWorker(config: Config, store: SellStore, wallets: Pick
           const planned = store.get(current.id)!;
           const raw = stepAmountRaw(planned);
           if (raw === 0n) { store.skipInterval(current.id, '0', 'Starting balance is smaller than the sell count'); return; }
-          await submit(current, wallet, pumpDevRawAmount(raw), raw, current.sellStrategy === 1);
+          await submit(current, wallet, raw.toString(), raw, current.sellStrategy === 1);
         } catch (error) {
           if (store.get(current.id)?.state === 'building') {
             if (current.sellStrategy === 2) {
               const planned = store.get(current.id)!;
-              store.skipInterval(current.id, decimalAmount(stepAmountRaw(planned), planned.tokenDecimals!), error instanceof Error ? error.message : 'Sell build failed');
+              const message = error instanceof Error ? error.message : 'Sell build failed';
+              if (/fetch failed|network|transport|timeout|timed out|\b429\b|\b5\d\d\b/i.test(message)) store.retry(current.id, Date.now() + 5000, message);
+              else store.skipInterval(current.id, decimalAmount(stepAmountRaw(planned), planned.tokenDecimals!), message);
             } else if (error instanceof SellValidationError) store.finish(current.id, 'needs_review', error.message);
             else store.retry(current.id, Date.now() + 5000, error instanceof Error ? error.message : 'Sell build failed');
           }

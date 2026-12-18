@@ -49,7 +49,7 @@ export function createHeliusSender(config: Config, fetchImpl: typeof fetch = fet
       }
       const message = TransactionMessage.decompile(transaction.message, { addressLookupTableAccounts: lookupTables });
       if (!message.instructions.some(ix => ix.programId.equals(ComputeBudgetProgram.programId) && ix.data[0] === 3)) {
-        throw new Error('PumpDev transaction is missing a compute unit price instruction required by Helius Sender');
+        throw new Error('Trade transaction is missing a compute unit price instruction required by Helius Sender');
       }
       const payer = signers[0]?.publicKey;
       if (!payer || !payer.equals(message.payerKey)) throw new Error('Sender tip payer does not match transaction payer');

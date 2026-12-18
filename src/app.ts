@@ -6,7 +6,7 @@ import { createDeployer, requestHash } from './deploy.js';
 import { createDeployQueueStore, createDeployQueueWorker } from './deploy-queue.js';
 import { createIdempotencyStore } from './idempotency.js';
 import { createPinataClient } from './pinata.js';
-import { createPumpDevClient } from './pumpdev.js';
+import { createPumpTradeBuilder } from './pump-trades.js';
 import { createSolanaClient } from './solana.js';
 import { createWalletStore } from './wallets.js';
 import { createSellStore, createSellWorker } from './sells.js';
@@ -45,14 +45,13 @@ export function createApp(config: Config, startWorker = false) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: Math.ceil(config.MAX_IMAGE_BYTES * 1.4) + 'b' }));
-  const pumpdev = createPumpDevClient(config);
+  const trades = createPumpTradeBuilder(config);
   const solana = createSolanaClient(config);
   const wallets = createWalletStore(config);
   const idempotency = createIdempotencyStore(config.DATA_DIR);
   const queue = createDeployQueueStore(config.DATA_DIR);
   const deployer = createDeployer(config, {
     pinata: createPinataClient(config),
-    pumpdev,
     solana,
     idempotency,
     wallets
@@ -60,8 +59,8 @@ export function createApp(config: Config, startWorker = false) {
   if (startWorker) {
     createDeployQueueWorker(config, queue, deployer, idempotency, solana).start();
     const sells = createSellStore(config.DATA_DIR);
-    createBuyWorker(config, createBuyStore(config.DATA_DIR), wallets, pumpdev, sells).start();
-    createSellWorker(config, sells, wallets, pumpdev).start();
+    createBuyWorker(config, createBuyStore(config.DATA_DIR), wallets, trades, sells).start();
+    createSellWorker(config, sells, wallets, trades).start();
   }
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
   app.get('/api/deploy/:jobId', auth(config.AUTHORIZATION_KEY), (req, res) => {

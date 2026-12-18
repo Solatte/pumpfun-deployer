@@ -1,6 +1,6 @@
 # pumpfun-deployer
 
-Authenticated API for uploading token metadata to Pinata and creating a Pump.fun token through PumpDev.
+Authenticated API for uploading token metadata to Pinata and creating a Pump.fun token. Token creation, individual buys, and scheduled sells are built locally with the official Pump SDK.
 
 ## Setup
 
@@ -11,6 +11,8 @@ npm run dev
 ```
 
 Set `WALLET_ENCRYPTION_KEY` to 64 random hexadecimal characters (`openssl rand -hex 32`) and keep a secure backup. A lost key makes encrypted wallets unrecoverable. The fresh `data/deployer.sqlite` is used for configuration and logs; the previous `data/idempotency.sqlite` is left untouched.
+
+`PUMP_BUNDLE_ALT` is optional and applies to locally built version-0 transactions in single-launch mode. Version-1 Jito bundle transactions do not use address lookup tables; their account addresses are encoded directly in the transaction.
 
 Configure wallets before deploying. Wallet 1 creates the token. Private keys are entered through a hidden prompt or standard input, never as command arguments.
 
@@ -31,22 +33,24 @@ npm run config -- tip 0.0001
 npm run config -- show
 ```
 
-Single mode uses wallet 1. An immediate buy uses Helius Sender SWQOS-only; amount `0` creates through standard RPC without a buy. Bundle mode uses Jito with up to four wallets and requires at least two positive buy amounts. Any wallet set to `0` remains configured but skips its buy. Use `mode single` to switch back.
+Single mode uses wallet 1. Creation and any immediate buy are built locally with `@pump-fun/pump-sdk`; an immediate buy uses Helius Sender SWQOS-only, while amount `0` creates through standard RPC without a buy. Bundle mode requires at least two positive buy amounts. It builds the token creation and up to four immediate buys locally with the same SDK, then sends them in one Jito bundle as signed version-1 transactions encoded in base64. When wallet 1 buys immediately, its buy instructions and token creation share the first transaction; additional buyers each use a separate transaction. The configured Jito tip is a System Program transfer in the first transaction. Compute limit, loaded-account data limit, and total priority fee are set in the version-1 message configuration, without Compute Budget instructions. Version-1 transactions support up to 4,096 serialized bytes; bundle transactions exceeding that limit are rejected before submission. Bundles use at most four transactions: creation with the immediate creator buy plus up to three additional buys, or creation plus up to three additional buys when wallet 1 does not buy immediately. The first three eligible additional buyers get bundle slots. You can configure more wallets; additional buyers use separate queued transactions. Any wallet set to `0` remains configured but skips its buy. Use `mode single` to switch back.
 
-`wallet set-buy-delay <position> <seconds>` sets a per-wallet delay from the token creation transaction's confirmed block time. In bundle mode, every positive-amount wallet with delay `0` buys in the same Jito bundle and slot as token creation, including wallet 1 when configured. Positive-delay wallets are queued as separate RPC transactions after the creation bundle confirms. If every buyer has a positive delay, creation uses standard RPC with no Jito bundle. In single mode, wallet 1 buys in the creation transaction when its delay is `0`, or separately when positive. A confirmed deploy job covers the creation bundle or transaction; delayed buys may still be pending. `buyAmountSol: 0` means wallet 1 did not buy in that creation path, even if it has a queued delayed buy. Buy amounts and delays are captured when the queued launch starts. Removing a wallet cancels its pending buy, but an already submitted signature is still inspected.
+`wallet set-buy-delay <position> <seconds>` sets a per-wallet delay from the token creation transaction's confirmed block time. In bundle mode, wallet order determines priority for the three additional bundle slots: wallets with amount `0` or a positive delay do not take a slot. If wallet 1 does not buy immediately, the bundle has at most three buyers. Remaining zero-delay buyers enter the existing buy queue with delay `0` and send separately through Helius Sender after creation confirms; they are not part of the creation slot. Positive-delay wallets keep their configured delay. If every buyer has a positive delay, creation uses standard RPC with no Jito bundle. In single mode, wallet 1 buys in the creation transaction when its delay is `0`, or separately when positive; other wallets are ignored. A confirmed deploy job covers the creation bundle or transaction, while queued buys may still be pending. `buyAmountSol: 0` means wallet 1 did not buy in that creation path, even if it has a queued delayed buy. Buy amounts and delays are captured when the queued launch starts. Removing a wallet cancels its pending buy, but an already submitted signature is still inspected.
 
 Buy jobs survive restarts in SQLite. The worker stores each signed transaction before broadcasting it, checks its signature on-chain, and never builds another transaction while that signature remains unresolved. A confirmed buy creates that wallet's sell job. If the blockhash expires and RPC has no status for the signature, the job becomes `expired` for manual reconciliation; it is never bought again automatically. Buy and sell workers check one job per polling cycle and back off after RPC rate limits.
 
-Individual buys and sells use Helius Sender's SWQOS-only endpoint. `RPC_URL` must contain a mainnet Helius `api-key`; the service uses it for the configurable `HELIUS_SENDER_URL`. The `tip` setting is paid per individual trade to a Helius Sender tip account, and per Jito bundle on the bundle path. It defaults to `0.0001` SOL. PumpDev's `PRIORITY_FEE` remains separate (`0.0005` SOL by default). The service checks that PumpDev's unsigned trade contains a compute unit price instruction before adding the Sender tip. Signed sell bytes are stored before broadcast; while the blockhash is valid, an uncertain send may rebroadcast the same bytes. An expired unresolved interval sell needs manual review. An expired unresolved final sale is retained in the attempt history, and the worker retries from the current wallet balance.
+Individual buys and sells use Helius Sender's SWQOS-only endpoint. `RPC_URL` must contain a mainnet Helius `api-key`; the service uses it for the configurable `HELIUS_SENDER_URL`. The `tip` setting is paid per individual trade to a Helius Sender tip account, and per Jito bundle on the bundle path. It defaults to `0.0001` SOL. `PRIORITY_FEE` remains separate (`0.0005` SOL by default) and is added locally to every transaction. Pump.fun protocol fees, any same-block fee, network fees, and routing tips still apply. Signed sell bytes are stored before broadcast; while the blockhash is valid, an uncertain send may rebroadcast the same bytes. An expired interval signature is retried only when RPC shows no status and the wallet holds the expected balance; otherwise it needs review. An expired unresolved final sale is retained in the attempt history, and the worker retries from the current wallet balance.
+
+Set `HOLDER_REWARDS=true` to create holder-rewards coins so creator-fee proceeds accrue to token holders; the default `false` routes them to the creator. This is permanent for each coin and applies to both single and bundle creation.
 
 ```sh
 npm run config -- buys list
 npm run config -- buys inspect 1
 ```
 
-Use `wallet set-sell <position> <duration-seconds> <count>` to enable automatic selling and `wallet set-sell-hold <position> <seconds>` to wait after the buy confirms before the first sale. The hold defaults to `0`. A count of 3–100 and duration of at least one second per sale are required. With hold `300`, duration `300`, and count `10`, sales target 300, 330, 360, …, 570 seconds after buy confirmation. New jobs capture the starting token balance and sell equal raw-token portions in the first nine slots. The tenth slot sells the current balance with PumpDev's `100%` amount. Each submitted interval sale confirms before the next is sent; a build error or confirmed transaction failure skips that slot. Once started, the amounts and times are fixed. Already started jobs retain their original 30% schedule.
+Use `wallet set-sell <position> <duration-seconds> <count>` to enable automatic selling and `wallet set-sell-hold <position> <seconds>` to wait after the buy confirms before the first sale. The hold defaults to `0`. A count of 1–100 and duration of at least one second per sale are required. `wallet set-sell 2 15 1` sells wallet 2's full token balance in one sale 15 seconds after its buy confirms, plus any separate sell hold. With hold `300`, duration `300`, and count `10`, sales target 300, 330, 360, …, 570 seconds after buy confirmation. New multi-sale jobs capture the starting token balance and sell equal raw-token portions in the earlier slots; the last slot sells the current raw balance. Each submitted interval sale confirms before the next is sent. Temporary network or server errors retry the same slot; deterministic build errors or confirmed transaction failures skip that slot. An expired interval signature is archived and retried only when RPC shows no status and the wallet balance still matches the expected unsold amount. Once started, the amounts and times are fixed. Already started jobs retain their original 30% schedule.
 
-The worker sends interval sales to PumpDev as integer raw-unit amounts. For every final `100%` attempt, it fetches the current balance and simulates the signed transaction. A failed simulation is never broadcast; the worker refreshes the balance and rebuilds after five seconds. A successful simulation is broadcast and confirmed on-chain, followed by another balance check. The worker repeats until the balance is zero. Every broadcast final attempt and signature is retained in SQLite and shown by `npm run config -- sells inspect <job-id>`. If an earlier final signature remains unresolved after its blockhash expires, a new attempt may incur extra fees if the old one appears later.
+The worker builds SDK sales with integer raw-token amounts for both bonding-curve tokens and graduated tokens on PumpSwap. For every final full-balance attempt, it fetches the current balance and simulates the signed transaction. A failed simulation is never broadcast; the worker refreshes the balance and rebuilds after five seconds. A successful simulation is broadcast and confirmed on-chain, followed by another balance check. The worker repeats until the balance is zero. Every broadcast final attempt and signature is retained in SQLite and shown by `npm run config -- sells inspect <job-id>`. If an earlier final signature remains unresolved after its blockhash expires, a new attempt may incur extra fees if the old one appears later.
 
 `wallet clear-sell <position>` disables the rule, cancels unsent scheduled sales, and queues one 100% liquidation for each mint with an active sell job for that wallet. The command prints queued mints and returns before the trades finish. The server checks any already submitted sale before liquidating the same mint. It does not trade unrelated token mints or SOL. Inspect the durable liquidation and its signature with `sells list` and `sells inspect <job-id>`.
 
@@ -56,6 +60,8 @@ npm run config -- sells inspect 1
 ```
 
 ## Deploy a token
+
+Bundle workflow: build and sign → simulate the complete ordered bundle through Helius `RPC_URL` → submit the same bytes to the Jito block engine in `JITO_URL` only when simulation reports `succeeded` → confirm on-chain. Helius exposes `simulateBundle` on the same authenticated RPC endpoint; the block-engine REST endpoint accepts `sendBundle`. An unavailable or failed simulation blocks submission and exposes the error on the deployment job. Simulation success does not guarantee auction selection or landing.
 
 ```sh
 curl -X POST http://localhost:3000/api/deploy \
@@ -76,7 +82,7 @@ curl -X POST http://localhost:3000/api/deploy \
   }'
 ```
 
-The request mirrors Pump.fun's create form fields. `description`, `twitter`, `telegram`, `website`, `coin_community`, and `createdOn` are optional; `showName` defaults to `true` and `createdOn` defaults to `https://pump.fun`. Optional fields are included in the uploaded metadata JSON using Pump.fun's field names. PumpDev generates the mint address normally. The image and generated `metadata.json` are uploaded through Pinata's public Files API (`POST https://uploads.pinata.cloud/v3/files`). Buy amounts are configured per wallet in SQLite, not in the request.
+The request mirrors Pump.fun's create form fields. `description`, `twitter`, `telegram`, `website`, `coin_community`, and `createdOn` are optional; `showName` defaults to `true` and `createdOn` defaults to `https://pump.fun`. Optional fields are included in the uploaded metadata JSON using Pump.fun's field names. The service generates mint addresses locally in both modes. The image and generated `metadata.json` are uploaded through Pinata's public Files API (`POST https://uploads.pinata.cloud/v3/files`). Buy amounts are configured per wallet in SQLite, not in the request.
 
 Each authenticated and valid deployment request is recorded in the `request_log` table in `data/deployer.sqlite`. The log includes the request fields, idempotency key, request hash, image MIME type, image base64 length, and timestamp. The image base64 content and all authentication or wallet secrets are excluded.
 
@@ -101,3 +107,5 @@ npm test
 npm run lint
 npm run build
 ```
+
+`npm run lint` runs the TypeScript type check. Tests and builds use mocked or locally compiled transactions; they do not submit live token launches or trades.

@@ -6,7 +6,6 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     AUTHORIZATION_KEY: 'a'.repeat(32),
     WALLET_ENCRYPTION_KEY: 'a'.repeat(64),
     RPC_URL: 'https://rpc.example.com',
-    PUMPDEV_API_URL: 'https://pumpdev.example.com',
     PINATA_JWT: 'pinata-secret',
     PINATA_GATEWAY: 'https://gateway.example.com/ipfs',
     JITO_URL: 'https://jito.example.com',

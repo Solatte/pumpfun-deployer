@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import type { Config } from './config.js';
 import { decodeImage } from './image.js';
 import { metadataFile, fileFromBuffer, type PinataClient } from './pinata.js';
-import type { PumpDevClient } from './pumpdev.js';
 import type { SolanaClient } from './solana.js';
 import type { DeployRequest, DeployResult } from './types.js';
 import type { IdempotencyStore, RequestAudit, BundleSubmission } from './idempotency.js';
+import { createPumpBundleBuilder, type BundleBuilder } from './pump-bundle.js';
 import type { WalletStore } from './wallets.js';
 
 export function buildMetadata(request: DeployRequest, imageUri: string) {
@@ -39,7 +39,9 @@ export function completedBundle(submission: BundleSubmission): DeployResult {
   return { mint: submission.mint, signature: submission.signatures[0], signatures: submission.signatures, ...(submission.bundleId ? { bundleId: submission.bundleId } : {}), metadataUri: submission.metadataUri, tokenUrl: `https://pump.fun/${submission.mint}`, buyAmountSol: submission.buyAmountSol, idempotencyKey: submission.key };
 }
 
-export function createDeployer(config: Config, deps: { pinata: PinataClient; pumpdev: PumpDevClient; solana: SolanaClient; idempotency: IdempotencyStore; wallets: Pick<WalletStore, 'snapshot'> }) {
+export function createDeployer(config: Config, deps: { pinata: PinataClient; solana: SolanaClient; idempotency: IdempotencyStore; wallets: Pick<WalletStore, 'snapshot'>; bundleBuilder?: Pick<BundleBuilder, 'build'>; singleBuilder?: Pick<BundleBuilder, 'buildSingle'> }) {
+  const bundleBuilder = deps.bundleBuilder ?? createPumpBundleBuilder(config);
+  const singleBuilder = deps.singleBuilder ?? createPumpBundleBuilder(config);
   const inFlight = new Map<string, { requestHash: string; promise: Promise<DeployResult> }>();
   return {
     logRequest(audit: RequestAudit): void {
@@ -75,34 +77,28 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
         const buyers = additional.filter(wallet => wallet.amountSol > 0);
         if (settings.mode === 'bundle' && (Number(creator.amountSol > 0) + buyers.length < 2)) throw new DeploymentConfigurationError('Bundle mode requires at least two wallets with positive buy amounts');
         const activeBuyers = settings.mode === 'bundle' ? [creator, ...buyers].filter(wallet => wallet.amountSol > 0) : creator.amountSol > 0 ? [creator] : [];
-        const immediateBuyers = activeBuyers.filter(wallet => !(wallet.buyDelaySeconds > 0));
-        const delayedBuyers = activeBuyers.filter(wallet => wallet.buyDelaySeconds > 0);
-        const creatorBuysAtCreation = immediateBuyers.some(wallet => wallet.publicKey === creator.publicKey);
+        const creatorBuysAtCreation = creator.amountSol > 0 && !(creator.buyDelaySeconds > 0);
+        const bundledBuyers = settings.mode === 'bundle' ? buyers.filter(wallet => !(wallet.buyDelaySeconds > 0)).slice(0, 3) : [];
+        const immediateBuyers = settings.mode === 'bundle'
+          ? [...(creatorBuysAtCreation ? [creator] : []), ...bundledBuyers]
+          : creatorBuysAtCreation ? [creator] : [];
+        const bundledKeys = new Set(immediateBuyers.map(wallet => wallet.publicKey));
+        const queuedBuyers = activeBuyers.filter(wallet => !bundledKeys.has(wallet.publicKey));
         const image = decodeImage(request.imageBase64, request.imageMimeType, config);
         const imageUri = await deps.pinata.uploadFile(fileFromBuffer(image.buffer, image.filename, image.mimeType));
         const metadata = buildMetadata(request, imageUri);
         const metadataUri = await deps.pinata.uploadFile(metadataFile(metadata));
-        const pumpPayload: Record<string, unknown> = {
-          publicKey: creator.publicKey,
-          name: request.name,
-          symbol: request.symbol,
-          uri: metadataUri,
-          slippage: config.SLIPPAGE,
-          priorityFee: config.PRIORITY_FEE
-        };
-        if (creatorBuysAtCreation) pumpPayload.buyAmountSol = creator.amountSol;
         let result: DeployResult;
         if (settings.mode === 'bundle' && immediateBuyers.length > 0) {
-          const bundledBuyers = buyers.filter(wallet => !(wallet.buyDelaySeconds > 0));
           const bundleWallets = [{ ...creator, amountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, ...bundledBuyers];
-          pumpPayload.jitoTip = settings.jitoTipSol;
-          pumpPayload.additionalBuyers = bundledBuyers.map(wallet => ({ publicKey: wallet.publicKey, amountSol: wallet.amountSol }));
-          const created = await deps.pumpdev.createBundle(pumpPayload);
+          const created = await bundleBuilder.build({ name: request.name, symbol: request.symbol, uri: metadataUri, creator, buyers: immediateBuyers, jitoTipSol: settings.jitoTipSol });
           try {
             await deps.solana.submitBundle(created, bundleWallets, {
               beforeSend(mint, signatures) {
                 assertClaim?.();
-                deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures, metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, immediateBuyers.map((wallet, index) => ({ walletPublicKey: wallet.publicKey, buySignature: signatures[index + 1], sellPercent: wallet.sellPercent })), delayedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds, sellPercent: wallet.sellPercent })));
+                const creatorSignature = signatures[0];
+                const additionalBuyers = immediateBuyers.filter(wallet => wallet.publicKey !== creator.publicKey);
+                deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures, metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, immediateBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, buySignature: wallet.publicKey === creator.publicKey ? creatorSignature : signatures[additionalBuyers.findIndex(item => item.publicKey === wallet.publicKey) + 1], sellPercent: wallet.sellPercent })), queuedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds ?? 0, sellPercent: wallet.sellPercent })));
               },
               onBundleId(bundleId) { deps.idempotency.setBundleId(key, bundleId); }
             });
@@ -113,12 +109,12 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; pum
           }
           result = completedBundle(deps.idempotency.getSubmission(key)!);
         } else {
-          const created = await deps.pumpdev.createToken(pumpPayload);
+          const created = await singleBuilder.buildSingle({ name: request.name, symbol: request.symbol, uri: metadataUri, creator, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 });
           let signature: string;
           try {
             signature = await deps.solana.signAndSend(created.transaction, created.mintSecretKey, creator, (mint, signed) => {
               assertClaim?.();
-              deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures: [signed], metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, settings.mode === 'single' && creatorBuysAtCreation ? [{ walletPublicKey: creator.publicKey, buySignature: signed, sellPercent: creator.sellPercent }] : [], delayedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds, sellPercent: wallet.sellPercent })));
+              deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures: [signed], metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, settings.mode === 'single' && creatorBuysAtCreation ? [{ walletPublicKey: creator.publicKey, buySignature: signed, sellPercent: creator.sellPercent }] : [], queuedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds ?? 0, sellPercent: wallet.sellPercent })));
             }, creatorBuysAtCreation ? settings.jitoTipSol : undefined);
           } catch (error) {
             const pending = deps.idempotency.getSubmission(key);

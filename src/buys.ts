@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { Connection, VersionedTransaction } from '@solana/web3.js';
 import type { Config } from './config.js';
 import type { WalletStore } from './wallets.js';
-import type { PumpDevClient } from './pumpdev.js';
+import type { TradeBuilder } from './pump-trades.js';
 import type { SellStore } from './sells.js';
 import { createHeliusSender, type SenderClient } from './helius-sender.js';
 
@@ -36,7 +36,7 @@ export function createBuyStore(dataDir: string) {
 export type BuyStore = ReturnType<typeof createBuyStore>;
 export type BuyRpc = Pick<Connection, 'getTransaction' | 'getSignatureStatuses' | 'isBlockhashValid'>;
 
-export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<WalletStore, 'snapshot'>, pumpdev: Pick<PumpDevClient, 'createTrade'>, sells: Pick<SellStore, 'create'>, rpc: BuyRpc = new Connection(config.RPC_URL, config.CONFIRMATION), sender: SenderClient = createHeliusSender(config)) {
+export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<WalletStore, 'snapshot'>, trades: Pick<TradeBuilder, 'buildBuy'>, sells: Pick<SellStore, 'create'>, rpc: BuyRpc = new Connection(config.RPC_URL, config.CONFIRMATION), sender: SenderClient = createHeliusSender(config)) {
   let running = false;
   let cursor = 0;
   let backoffUntil = 0;
@@ -51,7 +51,7 @@ export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<W
         cursor = current.id;
         try {
           if (current.state === 'submitted') {
-            const tx = await rpc.getTransaction(current.buySignature!, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+            const tx = await rpc.getTransaction(current.buySignature!, { commitment: 'confirmed', maxSupportedTransactionVersion: 1 });
             if (tx?.meta?.err === null) {
               sells.create(current.idempotencyKey, current.mint, [{ walletPublicKey: current.walletPublicKey, buySignature: current.buySignature!, sellPercent: current.sellPercent }]);
               store.finish(current.id, 'confirmed');
@@ -73,14 +73,14 @@ export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<W
           const wallet = wallets.snapshot().wallets.find(item => item.publicKey === current.walletPublicKey);
           if (!wallet) { store.finish(current.id, 'cancelled', 'Wallet removed'); continue; }
           if (current.state === 'awaiting_create') {
-            const create = await rpc.getTransaction(current.createSignature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+            const create = await rpc.getTransaction(current.createSignature, { commitment: 'confirmed', maxSupportedTransactionVersion: 1 });
             if (create?.meta?.err) store.finish(current.id, 'cancelled', 'Token creation failed on chain');
             else if (create?.meta?.err === null) store.confirmedCreate(current.id, create.blockTime ?? Math.floor(Date.now() / 1000));
             continue;
           }
           if (current.state !== 'scheduled' || current.createConfirmedAt === null || Date.now() < (current.createConfirmedAt + current.delaySeconds) * 1000 || Date.now() < current.nextAttemptAt || !store.claim(current.id)) continue;
           try {
-            const bytes = await pumpdev.createTrade({ publicKey: wallet.publicKey, action: 'buy', mint: current.mint, amount: current.amountSol, denominatedInSol: 'true', slippage: config.SLIPPAGE, priorityFee: config.PRIORITY_FEE });
+            const bytes = await trades.buildBuy({ publicKey: wallet.publicKey, mint: current.mint, amountSol: current.amountSol });
             const tx = VersionedTransaction.deserialize(bytes);
             const required = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures).map(key => key.toBase58());
             if (required.length !== 1 || required[0] !== wallet.publicKey || !tx.message.staticAccountKeys.some(key => key.toBase58() === current.mint)) throw new Error('Buy transaction does not match wallet and mint');

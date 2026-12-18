@@ -1,0 +1,175 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createRequire } from 'node:module';
+import { getTransactionDecoder } from '@solana/transactions';
+import { getCompiledTransactionMessageDecoder } from '@solana/transaction-messages';
+import { decompileTransactionMessage } from '@solana/transaction-messages';
+import { Keypair, SystemProgram, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
+import BN from 'bn.js';
+import bs58 from 'bs58';
+import { createPumpBundleBuilder, solToLamports } from '../src/pump-bundle.js';
+import { createHeliusSender } from '../src/helius-sender.js';
+import { testConfig } from './test-helpers.js';
+const { PUMP_PROGRAM_ID, PUMP_SDK, newBondingCurve } = createRequire(import.meta.url)('@pump-fun/pump-sdk') as typeof import('@pump-fun/pump-sdk');
+
+const tipAccount = Keypair.generate().publicKey;
+const wallet = (amountSol: number) => {
+  const keypair = Keypair.generate();
+  return { publicKey: keypair.publicKey.toBase58(), keypair, amountSol, buyDelaySeconds: 0, sellHoldSeconds: 0, sellPercent: 0 };
+};
+
+function fixture(extraInstruction?: TransactionInstruction) {
+  const create = vi.fn(async ({ mint, user, uri }) => new TransactionInstruction({ programId: PUMP_PROGRAM_ID, keys: [{ pubkey: mint, isSigner: true, isWritable: true }, { pubkey: user, isSigner: true, isWritable: true }], data: Buffer.concat([Buffer.from([1]), Buffer.from(uri)]) }));
+  const buy = vi.fn(async ({ user }) => [new TransactionInstruction({ programId: PUMP_PROGRAM_ID, keys: [{ pubkey: user, isSigner: true, isWritable: true }], data: Buffer.from([2]) }), ...(extraInstruction ? [extraInstruction] : [])]);
+  const quote = vi.fn(() => new BN(1_000_000));
+  const adapter: any = {
+    online: { fetchGlobal: vi.fn(async () => ({})), fetchFeeConfig: vi.fn(async () => ({})) },
+    offline: { createV2Instruction: create, buyExactQuoteInV3Instructions: buy },
+    quote,
+    curve: () => ({ virtualTokenReserves: new BN(1_000_000_000), realTokenReserves: new BN(1_000_000_000), virtualQuoteReserves: new BN(1_000_000_000), realQuoteReserves: new BN(0), tokenTotalSupply: new BN(1_000_000_000) })
+  };
+  const connection: any = { getLatestBlockhash: vi.fn(async () => ({ blockhash: Keypair.generate().publicKey.toBase58() })) };
+  const fetchTip = vi.fn(async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] })));
+  return { builder: createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter), create, buy, quote, connection, fetchTip };
+}
+
+function v1Instructions(encoded: string) {
+  const transaction = getTransactionDecoder().decode(Buffer.from(encoded, 'base64'));
+  const message = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
+  return decompileTransactionMessage(message as any).instructions;
+}
+
+describe('local Pump SDK creation bundle', () => {
+  it('builds ordered exact-SOL buys, one blockhash, priority instructions, and one Jito tip', async () => {
+    const creator = wallet(0.1);
+    const next = wallet(0.2);
+    const { builder, create, buy, quote, fetchTip } = fixture();
+    const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', creator, buyers: [creator, next], jitoTipSol: 0.0001 });
+    expect(result.transactions).toHaveLength(2);
+    expect(Keypair.fromSecretKey(bs58.decode(result.mintSecretKey)).publicKey.toBase58()).toBe(result.mint);
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', user: creator.keypair.publicKey, creator: creator.keypair.publicKey }));
+    expect(buy.mock.calls.map(([input]) => input.user.toBase58())).toEqual([creator.publicKey, next.publicKey]);
+    expect(buy.mock.calls.map(([input]) => input.quoteAmount.toString())).toEqual(['100000000', '200000000']);
+    expect(buy.mock.calls.every(([input]) => input.slippage === 90)).toBe(true);
+    expect(quote).toHaveBeenCalledTimes(2);
+    expect(fetchTip).toHaveBeenCalledWith(expect.stringContaining('/api/v1/getTipAccounts'), expect.objectContaining({ method: 'POST' }));
+    const decoded = result.transactions.map(entry => getTransactionDecoder().decode(Buffer.from(entry.transaction, 'base64')));
+    expect(decoded.every(tx => tx.messageBytes[0] === 0x81)).toBe(true);
+    expect(Object.keys(decoded[0].signatures).sort()).toEqual([creator.publicKey, result.mint].sort());
+    expect(Object.keys(decoded[1].signatures)).toEqual([next.publicKey]);
+    expect(result.transactions.map(entry => entry.signers)).toEqual([[creator.publicKey, result.mint], [next.publicKey]]);
+    const instructions = result.transactions.map(entry => v1Instructions(entry.transaction));
+    expect(instructions[0].filter(ix => ix.programAddress === PUMP_PROGRAM_ID.toBase58())).toHaveLength(2);
+    expect(instructions[0].filter(ix => ix.programAddress === SystemProgram.programId.toBase58())).toHaveLength(1);
+    expect(instructions[1].some(ix => ix.programAddress === SystemProgram.programId.toBase58())).toBe(false);
+    const tip = instructions[0].find(ix => ix.programAddress === SystemProgram.programId.toBase58())!;
+    expect(tip.accounts?.map(account => account.address)).toContain(tipAccount.toBase58());
+    expect(instructions.flat().some(ix => ix.programAddress === 'ComputeBudget111111111111111111111111111111')).toBe(false);
+  });
+
+  it('permits a delayed creator while bundling additional buyers', async () => {
+    const creator = wallet(0);
+    const buyer = wallet(0.2);
+    const { builder } = fixture();
+    const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: 'uri', creator, buyers: [buyer], jitoTipSol: 0.0001 });
+    expect(result.transactions).toHaveLength(2);
+    expect(result.transactions[1].signers).toEqual([buyer.publicKey]);
+  });
+
+  it('serializes the real SDK create and buy instructions without an extra transfer', async () => {
+    const creator = wallet(0.1);
+    const global: any = {
+      initialVirtualSolReserves: new BN('30000000000'),
+      initialVirtualTokenReserves: new BN('1073000000000000'),
+      initialRealTokenReserves: new BN('793100000000000'),
+      tokenTotalSupply: new BN('1000000000000000'),
+      mayhemModeEnabled: false,
+      whitelistedQuoteMints: []
+    };
+    const adapter: any = {
+      online: { fetchGlobal: async () => global, fetchFeeConfig: async () => ({}) },
+      offline: PUMP_SDK,
+      quote: () => new BN('3000000000000'),
+      curve: newBondingCurve
+    };
+    const connection: any = { getLatestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58() }) };
+    const fetchTip = async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] }));
+    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter);
+    const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', creator, buyers: [creator], jitoTipSol: 0.0001 });
+    expect(result.transactions).toHaveLength(1);
+    const instructions = result.transactions.map(entry => v1Instructions(entry.transaction));
+    expect(instructions[0].some(ix => ix.programAddress === PUMP_PROGRAM_ID.toBase58())).toBe(true);
+    expect(instructions[0].filter(ix => ix.programAddress === PUMP_PROGRAM_ID.toBase58())).toHaveLength(2);
+    expect(instructions[0].filter(ix => ix.programAddress === SystemProgram.programId.toBase58())).toHaveLength(1);
+    const single = await builder.buildSingle({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', creator, buyAmountSol: 0.1 });
+    const singleTx = VersionedTransaction.deserialize(bs58.decode(single.transaction));
+    const singleInstructions = TransactionMessage.decompile(singleTx.message).instructions;
+    expect(singleInstructions.filter(ix => ix.programId.equals(PUMP_PROGRAM_ID))).toHaveLength(2);
+    expect(singleInstructions.some(ix => ix.programId.toBase58() === '47db2zQxySA2fRDrnFKi8cvZRqkZTUUid6Lg4ktCZ1jU')).toBe(false);
+    expect(singleInstructions.some(ix => ix.programId.equals(SystemProgram.programId))).toBe(false);
+    const mint = Keypair.fromSecretKey(bs58.decode(single.mintSecretKey));
+    const sender = createHeliusSender(testConfig({ RPC_URL: 'https://mainnet.helius-rpc.com/?api-key=test' }), fetchTip as typeof fetch, {} as any, () => tipAccount);
+    const tipped = await sender.prepare(singleTx, [creator.keypair, mint], 0.0001);
+    expect(tipped.signed.length).toBeLessThanOrEqual(1232);
+    const createOnly = await builder.buildSingle({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', creator, buyAmountSol: 0 });
+    expect(TransactionMessage.decompile(VersionedTransaction.deserialize(bs58.decode(createOnly.transaction)).message).instructions.filter(ix => ix.programId.equals(PUMP_PROGRAM_ID))).toHaveLength(1);
+  });
+
+  it('fits four real SDK buys by putting the Jito tip on creation', async () => {
+    const creator = wallet(0.49);
+    const buyers = [creator, wallet(0.55), wallet(0.51), wallet(0.63)];
+    const global: any = {
+      initialVirtualSolReserves: new BN('30000000000'),
+      initialVirtualTokenReserves: new BN('1073000000000000'),
+      initialRealTokenReserves: new BN('793100000000000'),
+      tokenTotalSupply: new BN('1000000000000000'),
+      mayhemModeEnabled: false,
+      whitelistedQuoteMints: []
+    };
+    const adapter: any = {
+      online: { fetchGlobal: async () => global, fetchFeeConfig: async () => ({}) },
+      offline: PUMP_SDK,
+      quote: () => new BN('3000000000000'),
+      curve: newBondingCurve
+    };
+    const connection: any = { getLatestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58() }) };
+    const fetchTip = async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] }));
+    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter);
+    const result = await builder.build({ name: 'Circus Charlie', symbol: 'CCHARLIE', uri: `https://gateway.pinata.cloud/ipfs/${'b'.repeat(59)}`, creator, buyers, jitoTipSol: 0.0001 });
+    expect(result.transactions).toHaveLength(4);
+    const transactions = result.transactions.map(entry => getTransactionDecoder().decode(Buffer.from(entry.transaction, 'base64')));
+    expect(result.transactions.every(entry => Buffer.from(entry.transaction, 'base64').length <= 4096)).toBe(true);
+    const ixs = result.transactions.map(entry => v1Instructions(entry.transaction));
+    expect(ixs[0].filter(ix => ix.programAddress === SystemProgram.programId.toBase58())).toHaveLength(1);
+    expect(ixs.slice(1).every(instructions => instructions.every(ix => ix.programAddress !== SystemProgram.programId.toBase58()))).toBe(true);
+  });
+
+  it('rejects unexpected SDK transfers before signing or submission', async () => {
+    const creator = wallet(0.1);
+    const extra = SystemProgram.transfer({ fromPubkey: creator.keypair.publicKey, toPubkey: Keypair.generate().publicKey, lamports: 1000 });
+    const { builder } = fixture(extra);
+    await expect(builder.build({ name: 'Token', symbol: 'TKN', uri: 'uri', creator, buyers: [creator], jitoTipSol: 0.0001 })).rejects.toThrow('Unexpected System Program instruction');
+  });
+
+  it('rejects a combined version-1 transaction above 4,096 bytes before it can be submitted', async () => {
+    const creator = wallet(0.1);
+    const { builder } = fixture();
+    await expect(builder.build({ name: 'Token', symbol: 'TKN', uri: `https://example.com/${'x'.repeat(5000)}`, creator, buyers: [creator], jitoTipSol: 0.0001 })).rejects.toThrow(/size|4096|transaction/i);
+  });
+
+  it('rejects invalid amounts and duplicate buyers', async () => {
+    expect(solToLamports(0.0001)).toBe(100_000n);
+    expect(() => solToLamports(0.0000000001)).toThrow();
+    const creator = wallet(0.1);
+    const { builder } = fixture();
+    await expect(builder.build({ name: 'Token', symbol: 'TKN', uri: 'uri', creator, buyers: [creator, creator], jitoTipSol: 0.0001 })).rejects.toThrow('Duplicate');
+  });
+
+  it('caps the creation bundle at four buys and four transactions', async () => {
+    const creator = wallet(0.1);
+    const buyers = [creator, wallet(0.1), wallet(0.1), wallet(0.1)];
+    const { builder } = fixture();
+    const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: 'uri', creator, buyers, jitoTipSol: 0.0001 });
+    expect(result.transactions).toHaveLength(4);
+    await expect(builder.build({ name: 'Token', symbol: 'TKN', uri: 'uri', creator, buyers: [...buyers, wallet(0.1)], jitoTipSol: 0.0001 })).rejects.toThrow('buyer count');
+  });
+});

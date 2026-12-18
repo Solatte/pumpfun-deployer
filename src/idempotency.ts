@@ -66,8 +66,9 @@ export function createIdempotencyStore(dataDir: string): IdempotencyStore {
   const insertBuy = db.prepare('INSERT OR IGNORE INTO buy_jobs (idempotency_key, mint, create_signature, wallet_public_key, amount_sol, delay_seconds, sell_percent) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const reserveWithSells = db.transaction((submission: BundleSubmission, intents: SellIntent[], buyIntents: BuyIntent[]) => {
     reserve.run(submission.key, submission.requestHash, new Date().toISOString(), submission.mint, JSON.stringify(submission.signatures), submission.metadataUri, submission.buyAmountSol);
-    for (const intent of intents) if (intent.sellPercent > 0) insertSell.run(submission.key, submission.mint, intent.walletPublicKey, intent.buySignature);
-    for (const intent of buyIntents) insertBuy.run(submission.key, submission.mint, submission.signatures[0], intent.walletPublicKey, intent.amountSol, intent.delaySeconds, intent.sellPercent);
+    const tradeJobKey = `${submission.key}:${submission.mint}`;
+    for (const intent of intents) if (intent.sellPercent > 0) insertSell.run(tradeJobKey, submission.mint, intent.walletPublicKey, intent.buySignature);
+    for (const intent of buyIntents) insertBuy.run(tradeJobKey, submission.mint, submission.signatures[0], intent.walletPublicKey, intent.amountSol, intent.delaySeconds, intent.sellPercent);
   });
   const setBundle = db.prepare('UPDATE uncertain_submission SET bundle_id = ? WHERE key = ?');
   return {

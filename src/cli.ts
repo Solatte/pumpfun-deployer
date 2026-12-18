@@ -76,7 +76,7 @@ async function main() {
     const wallet = createWalletStore(config).list().find(item => item.publicKey === job.walletPublicKey);
     const dueAt = sellDueAt(job, wallet?.sellStartDelaySeconds ?? 0, wallet?.sellDurationSeconds ?? 0, wallet?.sellCount ?? 1);
     const { signedTransaction: _signedTransaction, ...safeJob } = job;
-    console.log({ ...safeJob, sellStartDelaySeconds: job.firstDueAt !== null && job.buyConfirmedAt !== null ? job.firstDueAt - job.buyConfirmedAt : wallet?.sellStartDelaySeconds ?? null, sellDurationSeconds: job.plannedDurationSeconds ?? wallet?.sellDurationSeconds ?? null, dueAt: dueAt !== null ? new Date(dueAt * 1000).toISOString() : null, steps: sells.steps(job.id), finalAttempts: sells.finalAttempts(job.id) });
+    console.log({ ...safeJob, sellStartDelaySeconds: job.firstDueAt !== null && job.buyConfirmedAt !== null ? job.firstDueAt - job.buyConfirmedAt : wallet?.sellStartDelaySeconds ?? null, sellDurationSeconds: job.plannedDurationSeconds ?? wallet?.sellDurationSeconds ?? null, dueAt: dueAt !== null ? new Date(dueAt * 1000).toISOString() : null, steps: sells.steps(job.id), intervalAttempts: sells.intervalAttempts(job.id), finalAttempts: sells.finalAttempts(job.id) });
     return;
   }
   const store = createWalletStore(config);

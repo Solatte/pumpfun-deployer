@@ -16,8 +16,12 @@
     "lint": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@pump-fun/pump-sdk": "4.3.1",
+    "@solana/kit": "^8.6.0",
+    "@solana/spl-token": "0.4.13",
     "@solana/web3.js": "^1.98.4",
     "better-sqlite3": "^11.8.1",
+    "bn.js": "5.2.2",
     "bs58": "^6.0.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
@@ -25,6 +29,7 @@
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
+    "@types/bn.js": "5.2.0",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.5",
     "supertest": "^7.0.0",

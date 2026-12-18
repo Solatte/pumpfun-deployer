@@ -77,7 +77,6 @@ export function createWalletStore(config: Config) {
     add(secret: string, amountSol: number) {
       amount(amountSol);
       const items = rows();
-      if (items.length >= 4) throw new Error('Maximum four wallets');
       const keypair = parseKeypair(secret);
       const publicKey = keypair.publicKey.toBase58();
       if (items.some(item => item.public_key === publicKey)) throw new Error('Wallet already configured');
@@ -114,7 +113,7 @@ export function createWalletStore(config: Config) {
       if (db.prepare('UPDATE wallets SET buy_delay_seconds = ? WHERE position = ?').run(seconds, position).changes !== 1) throw new Error('Invalid wallet position');
     },
     setSell(position: number, durationSeconds: number, count: number) {
-      if (!Number.isSafeInteger(count) || count < 3 || count > 100) throw new Error('Sell count must be between 3 and 100');
+      if (!Number.isSafeInteger(count) || count < 1 || count > 100) throw new Error('Sell count must be between 1 and 100');
       if (!Number.isSafeInteger(durationSeconds) || durationSeconds < count) throw new Error('Sell duration must be at least the sell count in seconds');
       if (!Number.isInteger(position) || db.prepare('UPDATE wallets SET sell_hold_seconds = ?, sell_percent = 100, sell_duration_seconds = 0, sell_count = ?, sell_enabled = 1 WHERE position = ?').run(durationSeconds, count, position).changes !== 1) throw new Error('Invalid wallet position');
     },
