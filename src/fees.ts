@@ -5,7 +5,7 @@ import type { Config } from './config.js';
 import type { WalletStore } from './wallets.js';
 
 const require = createRequire(import.meta.url);
-const { OnlinePumpSdk } = require('@pump-fun/pump-sdk') as { OnlinePumpSdk: new (connection: Connection) => any };
+const { OnlinePumpSdk, PUMP_SDK } = require('@pump-fun/pump-sdk') as { OnlinePumpSdk: new (connection: Connection) => any; PUMP_SDK: any };
 
 export function createFeeSweeper(config: Config, wallets: Pick<WalletStore, 'snapshot'>, connection = new Connection(config.RPC_URL, config.CONFIRMATION)) {
   let running = false;
@@ -43,7 +43,7 @@ export function createFeeSweeper(config: Config, wallets: Pick<WalletStore, 'sna
             // Ordinary creator-reward coins do not have a FeeSharingConfig.
             // Sweep their bonding-curve bucket directly to the creator vault.
             const state = await sdk.fetchBuyState(mint, payer.keypair.publicKey);
-            instructions = [await sdk.sweepCreatorFeeInstruction({
+            instructions = [await PUMP_SDK.sweepCreatorFeeInstruction({
               payer: payer.keypair.publicKey,
               mint,
               creator: state.bondingCurve.creator,
