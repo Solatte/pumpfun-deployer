@@ -30,14 +30,34 @@ export function createFeeSweeper(config: Config, wallets: Pick<WalletStore, 'sna
       const results: unknown[] = [];
       for (const mintText of mints()) {
         try {
-          const built = await sdk.buildDistributeCreatorFeesInstructions(new PublicKey(mintText), { payer: payer.keypair.publicKey });
-          if (!built.instructions.length) { results.push({ mint: mintText, state: 'skipped', reason: 'No fee instructions' }); continue; }
+          const mint = new PublicKey(mintText);
+          let instructions: any[];
+          let graduated = false;
+          try {
+            const built = await sdk.buildDistributeCreatorFeesInstructions(mint, { payer: payer.keypair.publicKey });
+            instructions = built.instructions;
+            graduated = built.isGraduated;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : '';
+            if (!message.includes('Sharing config not found')) throw error;
+            // Ordinary creator-reward coins do not have a FeeSharingConfig.
+            // Sweep their bonding-curve bucket directly to the creator vault.
+            const state = await sdk.fetchBuyState(mint, payer.keypair.publicKey);
+            instructions = [await sdk.sweepCreatorFeeInstruction({
+              payer: payer.keypair.publicKey,
+              mint,
+              creator: state.bondingCurve.creator,
+              quoteMint: state.bondingCurve.quoteMint,
+              quoteTokenProgram: state.quoteTokenProgram
+            })];
+          }
+          if (!instructions.length) { results.push({ mint: mintText, state: 'skipped', reason: 'No fee instructions' }); continue; }
           const latest = await connection.getLatestBlockhash(config.CONFIRMATION);
-          const tx = new VersionedTransaction(new TransactionMessage({ payerKey: payer.keypair.publicKey, recentBlockhash: latest.blockhash, instructions: built.instructions }).compileToV0Message());
+          const tx = new VersionedTransaction(new TransactionMessage({ payerKey: payer.keypair.publicKey, recentBlockhash: latest.blockhash, instructions }).compileToV0Message());
           tx.sign([payer.keypair]);
           const signature = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 3 });
           await connection.confirmTransaction({ signature, blockhash: latest.blockhash, lastValidBlockHeight: latest.lastValidBlockHeight }, config.CONFIRMATION);
-          results.push({ mint: mintText, state: 'confirmed', signature, graduated: built.isGraduated });
+          results.push({ mint: mintText, state: 'confirmed', signature, graduated });
         } catch (error) { results.push({ mint: mintText, state: 'failed', error: error instanceof Error ? error.message : 'Fee sweep failed' }); }
       }
       return { tokens: results.length, results };
