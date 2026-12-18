@@ -43,6 +43,8 @@ Individual buys and sells use Helius Sender's SWQOS-only endpoint. `RPC_URL` mus
 
 Set `HOLDER_REWARDS=true` to create holder-rewards coins so creator-fee proceeds accrue to token holders; the default `false` routes them to the creator. This is permanent for each coin and applies to both single and bundle creation.
 
+`POST /api/fees/sweep` sweeps and distributes fees for every token recorded by the deployer, using wallet 1 as payer and signer. It returns per-token signatures and failures; requests are serialized to prevent concurrent sweeps.
+
 ```sh
 npm run config -- buys list
 npm run config -- buys inspect 1

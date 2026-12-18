@@ -11,6 +11,7 @@ import { createSolanaClient } from './solana.js';
 import { createWalletStore } from './wallets.js';
 import { createSellStore, createSellWorker } from './sells.js';
 import { createBuyStore, createBuyWorker } from './buys.js';
+import { createFeeSweeper } from './fees.js';
 
 const optionalUrl = z.preprocess((value) => value === '' ? undefined : value, z.string().url().optional());
 
@@ -48,6 +49,7 @@ export function createApp(config: Config, startWorker = false) {
   const trades = createPumpTradeBuilder(config);
   const solana = createSolanaClient(config);
   const wallets = createWalletStore(config);
+  const fees = createFeeSweeper(config, wallets);
   const idempotency = createIdempotencyStore(config.DATA_DIR);
   const queue = createDeployQueueStore(config.DATA_DIR);
   const deployer = createDeployer(config, {
@@ -63,6 +65,10 @@ export function createApp(config: Config, startWorker = false) {
     createSellWorker(config, sells, wallets, trades).start();
   }
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+  app.post('/api/fees/sweep', auth(config.AUTHORIZATION_KEY), async (_req, res) => {
+    try { return res.json(await fees.sweepAll()); }
+    catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : 'Fee sweep failed' }); }
+  });
   app.get('/api/deploy/:jobId', auth(config.AUTHORIZATION_KEY), (req, res) => {
     const id = Number(req.params.jobId);
     if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'Invalid deployment job ID' });
