@@ -41,15 +41,14 @@ export function createFeeSweeper(config: Config, wallets: Pick<WalletStore, 'sna
             const message = error instanceof Error ? error.message : '';
             if (!message.includes('Sharing config not found')) throw error;
             // Ordinary creator-reward coins do not have a FeeSharingConfig.
-            // Sweep their bonding-curve bucket directly to the creator vault.
+            // Use the documented collect_creator_fee_v2 / AMM collection path.
             const state = await sdk.fetchBuyState(mint, payer.keypair.publicKey);
-            instructions = [await PUMP_SDK.sweepCreatorFeeInstruction({
-              payer: payer.keypair.publicKey,
-              mint,
-              creator: state.bondingCurve.creator,
-              quoteMint: state.bondingCurve.quoteMint,
-              quoteTokenProgram: state.quoteTokenProgram
-            })];
+            instructions = await sdk.collectCoinCreatorFeeV2Instructions(
+              state.bondingCurve.creator,
+              state.quoteMint,
+              state.quoteTokenProgram,
+              payer.keypair.publicKey,
+            );
           }
           if (!instructions.length) { results.push({ mint: mintText, state: 'skipped', reason: 'No fee instructions' }); continue; }
           const latest = await connection.getLatestBlockhash(config.CONFIRMATION);
