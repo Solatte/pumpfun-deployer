@@ -35,6 +35,13 @@ export function solToLamports(sol: number): bigint {
   return BigInt(lamports);
 }
 
+export function generatePumpMint(generate: () => Keypair = () => Keypair.generate()): Keypair {
+  for (;;) {
+    const candidate = generate();
+    if (candidate.publicKey.toBase58().endsWith('pump')) return candidate;
+  }
+}
+
 async function compile(payer: PublicKey, blockhash: string, lastValidBlockHeight: number, instructions: TransactionInstruction[], expectedSigners: Keypair[], priorityFeeSol: number, units: number, tip?: { account: PublicKey; lamports: bigint }): Promise<{ transaction: string; signature: string }> {
   const allowed = new Set([PUMP_PROGRAM_ID.toBase58(), ASSOCIATED_TOKEN_PROGRAM_ID.toBase58(), SystemProgram.programId.toBase58()]);
   if (instructions.some(ix => !allowed.has(ix.programId.toBase58()))) throw new Error('Unexpected program in Pump SDK bundle instructions');
@@ -86,7 +93,7 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
   const makeCurve = adapter?.curve ?? newBondingCurve;
   return {
     async buildSingle({ name, symbol, uri, creator, buyAmountSol }) {
-      const mint = Keypair.generate();
+      const mint = generatePumpMint();
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const instructions: TransactionInstruction[] = [create];
@@ -112,7 +119,7 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
       if (!tipResponse.ok || tipData.error || !tipData.result?.length) throw new Error('Unable to fetch Jito tip account');
       const tipAccount = new PublicKey(tipData.result[Math.floor(Math.random() * tipData.result.length)]);
       const [global, feeConfig, latest] = await Promise.all([sdk.fetchGlobal(), sdk.fetchFeeConfig(), connection.getLatestBlockhash(config.CONFIRMATION)]);
-      const mint = Keypair.generate();
+      const mint = generatePumpMint();
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const creatorBuy = buyers.find(wallet => wallet.publicKey === creator.publicKey);

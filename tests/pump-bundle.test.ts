@@ -6,7 +6,7 @@ import { decompileTransactionMessage } from '@solana/transaction-messages';
 import { Keypair, SystemProgram, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import BN from 'bn.js';
 import bs58 from 'bs58';
-import { createPumpBundleBuilder, solToLamports } from '../src/pump-bundle.js';
+import { createPumpBundleBuilder, generatePumpMint, solToLamports } from '../src/pump-bundle.js';
 import { createHeliusSender } from '../src/helius-sender.js';
 import { testConfig } from './test-helpers.js';
 const { PUMP_PROGRAM_ID, PUMP_SDK, newBondingCurve } = createRequire(import.meta.url)('@pump-fun/pump-sdk') as typeof import('@pump-fun/pump-sdk');
@@ -39,6 +39,14 @@ function v1Instructions(encoded: string) {
 }
 
 describe('local Pump SDK creation bundle', () => {
+  it('searches candidates until the mint address ends in pump', () => {
+    const matches = Keypair.generate();
+    const candidates = [Keypair.generate(), matches];
+    const generate = vi.fn(() => candidates.shift()!);
+    expect(generatePumpMint(generate)).toBe(matches);
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
   it('builds ordered exact-SOL buys, one blockhash, priority instructions, and one Jito tip', async () => {
     const creator = wallet(0.1);
     const next = wallet(0.2);
