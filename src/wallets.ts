@@ -143,6 +143,14 @@ export function createWalletStore(config: Config) {
         return queued;
       })();
     },
+    disableSell(position: number) {
+      if (!Number.isInteger(position)) throw new Error('Invalid wallet position');
+      const changed = db.prepare('UPDATE wallets SET sell_enabled = 0, sell_percent = 0, sell_hold_seconds = 0, sell_start_delay_seconds = 0, sell_duration_seconds = 0, sell_count = 1 WHERE position = ?').run(position).changes;
+      if (changed !== 1) throw new Error('Invalid wallet position');
+      if (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sell_jobs'").get()) {
+        db.prepare("UPDATE sell_jobs SET state = 'cancelled', error = 'Sell disabled for wallet' WHERE wallet_public_key = (SELECT public_key FROM wallets WHERE position = ?) AND state IN ('awaiting_buy', 'scheduled', 'building', 'checking_balance', 'cleanup_building')").run(position);
+      }
+    },
     setMode(mode: string) {
       if (mode !== 'single' && mode !== 'bundle') throw new Error('Mode must be single or bundle');
       db.prepare('UPDATE launch_settings SET mode = ? WHERE id = 1').run(mode);
