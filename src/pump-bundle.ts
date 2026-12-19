@@ -18,6 +18,7 @@ const { getBuyV3TokenAmountFromQuoteAmount, newBondingCurve, OnlinePumpSdk, PUMP
 export type LocalBundle = { mint: string; mintSecretKey: string; transactions: { transaction: string; signature: string; signers: string[] }[] };
 export type LocalCreate = { mint: string; mintSecretKey: string; transaction: string };
 export type BundleBuilder = {
+  startMintPool(): void;
   build(input: { name: string; symbol: string; uri: string; creator: LaunchWallet; buyers: LaunchWallet[]; jitoTipSol: number }): Promise<LocalBundle>;
   buildSingle(input: { name: string; symbol: string; uri: string; creator: LaunchWallet; buyAmountSol: number }): Promise<LocalCreate>;
 };
@@ -35,11 +36,28 @@ export function solToLamports(sol: number): bigint {
   return BigInt(lamports);
 }
 
-export function generatePumpMint(generate: () => Keypair = () => Keypair.generate()): Keypair {
-  for (;;) {
+export async function generatePumpMint(generate: () => Keypair = () => Keypair.generate(), yieldEvery = 10_000): Promise<Keypair> {
+  for (let attempts = 1; ; attempts++) {
     const candidate = generate();
     if (candidate.publicKey.toBase58().endsWith('pump')) return candidate;
+    if (attempts % yieldEvery === 0) await new Promise<void>(resolve => setImmediate(resolve));
   }
+}
+
+export function createPumpMintPool(intervalMs = 180_000, generate = generatePumpMint) {
+  let ready: Keypair | undefined;
+  let generating: Promise<void> | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const fill = () => {
+    if (ready || generating) return generating;
+    generating = generate().then(mint => { ready = mint; }).finally(() => { generating = undefined; });
+    return generating;
+  };
+  return {
+    start() { void fill(); timer ??= setInterval(() => { void fill(); }, intervalMs); timer.unref?.(); },
+    async take() { this.start(); if (!ready) await fill(); while (!ready) await new Promise<void>(resolve => setTimeout(resolve, 10)); const mint = ready; ready = undefined; void fill(); return mint!; },
+    stop() { if (timer) clearInterval(timer); timer = undefined; }
+  };
 }
 
 async function compile(payer: PublicKey, blockhash: string, lastValidBlockHeight: number, instructions: TransactionInstruction[], expectedSigners: Keypair[], priorityFeeSol: number, units: number, tip?: { account: PublicKey; lamports: bigint }): Promise<{ transaction: string; signature: string }> {
@@ -86,14 +104,15 @@ async function compileV0(payer: PublicKey, blockhash: string, instructions: Tran
   return bs58.encode(bytes);
 }
 
-export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION), adapter?: BundleSdk): BundleBuilder {
+export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION), adapter?: BundleSdk, mintPool = createPumpMintPool()): BundleBuilder {
   const sdk = adapter?.online ?? new OnlinePumpSdk(connection);
   const offline = adapter?.offline ?? PUMP_SDK;
   const quote = adapter?.quote ?? getBuyV3TokenAmountFromQuoteAmount;
   const makeCurve = adapter?.curve ?? newBondingCurve;
   return {
+    startMintPool() { mintPool.start(); },
     async buildSingle({ name, symbol, uri, creator, buyAmountSol }) {
-      const mint = generatePumpMint();
+      const mint = await mintPool.take();
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const instructions: TransactionInstruction[] = [create];
@@ -119,7 +138,7 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
       if (!tipResponse.ok || tipData.error || !tipData.result?.length) throw new Error('Unable to fetch Jito tip account');
       const tipAccount = new PublicKey(tipData.result[Math.floor(Math.random() * tipData.result.length)]);
       const [global, feeConfig, latest] = await Promise.all([sdk.fetchGlobal(), sdk.fetchFeeConfig(), connection.getLatestBlockhash(config.CONFIRMATION)]);
-      const mint = generatePumpMint();
+      const mint = await mintPool.take();
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const creatorBuy = buyers.find(wallet => wallet.publicKey === creator.publicKey);

@@ -40,8 +40,10 @@ export function completedBundle(submission: BundleSubmission): DeployResult {
 }
 
 export function createDeployer(config: Config, deps: { pinata: PinataClient; solana: SolanaClient; idempotency: IdempotencyStore; wallets: Pick<WalletStore, 'snapshot'>; bundleBuilder?: Pick<BundleBuilder, 'build'>; singleBuilder?: Pick<BundleBuilder, 'buildSingle'> }) {
-  const bundleBuilder = deps.bundleBuilder ?? createPumpBundleBuilder(config);
-  const singleBuilder = deps.singleBuilder ?? createPumpBundleBuilder(config);
+  const defaultBuilder = createPumpBundleBuilder(config);
+  const bundleBuilder = deps.bundleBuilder ?? defaultBuilder;
+  const singleBuilder = deps.singleBuilder ?? defaultBuilder;
+  defaultBuilder.startMintPool();
   const inFlight = new Map<string, { requestHash: string; promise: Promise<DeployResult> }>();
   return {
     logRequest(audit: RequestAudit): void {
