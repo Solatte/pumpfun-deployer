@@ -18,7 +18,7 @@ describe('deployment queue', () => {
     const dir = directory();
     try {
       const config = testConfig({ DATA_DIR: dir });
-      expect(loadConfig({ AUTHORIZATION_KEY: config.AUTHORIZATION_KEY, WALLET_ENCRYPTION_KEY: config.WALLET_ENCRYPTION_KEY, RPC_URL: config.RPC_URL, PINATA_JWT: config.PINATA_JWT }).DEPLOY_INTERVAL_SECONDS).toBe(120);
+      expect(loadConfig({ AUTHORIZATION_KEY: config.AUTHORIZATION_KEY, WALLET_ENCRYPTION_KEY: config.WALLET_ENCRYPTION_KEY, WALLET_SEED_PHRASE: config.WALLET_SEED_PHRASE, RPC_URL: config.RPC_URL, PINATA_JWT: config.PINATA_JWT }).DEPLOY_INTERVAL_SECONDS).toBe(120);
       const app = createApp(config, false);
       const headers = { Authorization: `Bearer ${config.AUTHORIZATION_KEY}`, 'Idempotency-Key': 'alpha' };
       const unauthorized = await request(app).post('/api/deploy').set('Idempotency-Key', 'alpha').send(payload('Alpha'));

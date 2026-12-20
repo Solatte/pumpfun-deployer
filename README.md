@@ -14,17 +14,16 @@ Set `WALLET_ENCRYPTION_KEY` to 64 random hexadecimal characters (`openssl rand -
 
 `PUMP_BUNDLE_ALT` is optional and applies to locally built version-0 transactions in single-launch mode. Version-1 Jito bundle transactions do not use address lookup tables; their account addresses are encoded directly in the transaction.
 
-Configure wallets before deploying. Wallet 1 creates the token. Private keys are entered through a hidden prompt or standard input, never as command arguments.
+Set `WALLET_SEED_PHRASE` in `.env` to a backed-up BIP-39 recovery phrase. Wallet keys are derived locally and deterministically with the Solana path `m/44'/501'/{index}'/0'`; the phrase is not written to the database or logs. Never commit or share `.env`.
+
+Generate wallet positions before deploying. Wallet 1 creates the token. Wallet positions cannot be removed or reordered; strategies are configured by position.
 
 ```sh
-npm run config -- wallet add 0.1
-npm run config -- wallet add 0.2
+npm run config -- wallet generate 10
 npm run config -- wallet list
-npm run config -- wallet set-amount 2 0.25
+npm run config -- wallet set-amount 1 0.25
 npm run config -- wallet set-buy-delay 1 30
 npm run config -- wallet set-buy-delay 2 60
-npm run config -- wallet move 2 1
-npm run config -- wallet remove 2
 npm run config -- wallet set-sell 1 60 4
 npm run config -- wallet set-sell-hold 1 300
 npm run config -- wallet clear-sell 1
@@ -63,7 +62,7 @@ npm run config -- sells inspect 1
 
 ## Deploy a token
 
-Bundle workflow: build and sign → simulate the complete ordered bundle through Helius `RPC_URL` → submit the same bytes to the Jito block engine in `JITO_URL` only when simulation reports `succeeded` → confirm on-chain. Helius exposes `simulateBundle` on the same authenticated RPC endpoint; the block-engine REST endpoint accepts `sendBundle`. An unavailable or failed simulation blocks submission and exposes the error on the deployment job. Simulation success does not guarantee auction selection or landing.
+Bundle workflow: build and sign → verify signatures, transaction size, and blockhash validity locally → submit the signed transactions to the Jito block engine in `JITO_URL` → confirm on-chain. An expired blockhash is refreshed and the same bundle instructions are re-signed before submission. The bundle path does not call Helius `simulateBundle`, so transaction execution errors may first appear as a Jito rejection or failed on-chain confirmation. Jito accepting `sendBundle` does not guarantee auction selection or landing.
 
 ```sh
 curl -X POST http://localhost:3000/api/deploy \

@@ -16,7 +16,7 @@ describe('submission persistence', () => {
       expect(second.getSubmission('new')).toMatchObject({ mint: 'mint', signatures: ['create', 'buy'], bundleId: 'bundle-id' });
       expect(readBundleSubmission(dir, 'new')).toMatchObject({ mint: 'mint', signatures: ['create', 'buy'] });
       const db = new Database(path.join(dir, 'deployer.sqlite'));
-      expect(db.prepare('SELECT buy_signature, sell_strategy FROM sell_jobs WHERE idempotency_key = ?').get('new')).toMatchObject({ buy_signature: 'buy', sell_strategy: 2 });
+      expect(db.prepare('SELECT buy_signature, sell_strategy FROM sell_jobs WHERE idempotency_key = ?').get('new:mint')).toMatchObject({ buy_signature: 'buy', sell_strategy: 2 });
       db.prepare('INSERT INTO uncertain_submission (key, request_hash, created_at) VALUES (?, ?, ?)').run('legacy', 'old-hash', new Date().toISOString());
       expect(second.getSubmission('legacy')).toMatchObject({ mint: '', signatures: [] });
       db.close();
@@ -34,7 +34,7 @@ describe('submission persistence', () => {
       const check = new Database(path.join(dir, 'deployer.sqlite'));
       expect(check.prepare('SELECT idempotency_key, sell_strategy FROM sell_jobs ORDER BY id').all()).toEqual([
         { idempotency_key: 'old', sell_strategy: 1 },
-        { idempotency_key: 'new', sell_strategy: 2 }
+        { idempotency_key: 'new:new-mint', sell_strategy: 2 }
       ]);
       check.close();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }

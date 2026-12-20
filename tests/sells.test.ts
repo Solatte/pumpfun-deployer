@@ -753,7 +753,7 @@ describe('durable auto-sells', () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('skips zero percent and cancels a removed wallet job', async () => {
+  it('skips zero percent and does not expose wallet removal', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-sell-test-'));
     try {
       const config = testConfig({ DATA_DIR: dir });
@@ -766,8 +766,7 @@ describe('durable auto-sells', () => {
       const store = createSellStore(dir);
       store.create('launch', 'mint', [{ walletPublicKey: first.publicKey.toBase58(), buySignature: 'a', sellPercent: 0 }, { walletPublicKey: second.publicKey.toBase58(), buySignature: 'b', sellPercent: 50 }]);
       expect(store.list()).toHaveLength(1);
-      wallets.remove(2);
-      expect(store.list()[0].state).toBe('cancelled');
+      expect((wallets as any).remove).toBeUndefined();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
   it('rotates through multiple due jobs without starving an older wallet', async () => {

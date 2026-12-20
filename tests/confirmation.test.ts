@@ -25,6 +25,31 @@ async function signedV1(payer: Keypair, blockhash: string, additional?: Keypair)
 }
 
 describe('bundle confirmation', () => {
+  it('refreshes an expired signed bundle before reservation or Jito send', async () => {
+    const creator = Keypair.generate();
+    const mint = Keypair.generate();
+    const oldHash = Keypair.generate().publicKey.toBase58();
+    const newHash = Keypair.generate().publicKey.toBase58();
+    const makeBundle = async (blockhash: string) => ({ mint: mint.publicKey.toBase58(), mintSecretKey: bs58.encode(mint.secretKey), blockhash, transactions: [{ ...await signedV1(creator, blockhash, mint), signers: [creator.publicKey.toBase58(), mint.publicKey.toBase58()] }] });
+    const bundle = { ...await makeBundle(oldHash), refreshBlockhash: vi.fn(() => makeBundle(newHash)) };
+    const sent: string[] = [];
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const payload = JSON.parse(init.body as string);
+      expect(payload.method).toBe('sendBundle');
+      sent.push(payload.params[0][0]);
+      return new Response(JSON.stringify({ error: { message: 'test stop' } }), { status: 400 });
+    });
+    const isBlockhashValid = vi.fn().mockResolvedValueOnce({ value: false }).mockResolvedValueOnce({ value: true });
+    const connection = { isBlockhashValid } as unknown as Connection;
+    const reserved: string[][] = [];
+    const client = createSolanaClient(testConfig(), fetchMock as typeof fetch, connection);
+    await expect(client.submitBundle(bundle, [{ publicKey: creator.publicKey.toBase58(), keypair: creator, amountSol: 0.1 }], { beforeSend(_mint, signatures) { reserved.push(signatures); }, onBundleId() {} })).rejects.toThrow('test stop');
+    expect(bundle.refreshBlockhash).toHaveBeenCalledOnce();
+    expect(isBlockhashValid.mock.calls.map(([hash]) => hash)).toEqual([oldHash, newHash]);
+    expect(reserved).toHaveLength(1);
+    expect(sent).toEqual([(await makeBundle(newHash)).transactions[0].transaction]);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
   it('persists identifiers before Jito send and keeps a timeout inconclusive', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValue(61_000);
     try {
@@ -37,7 +62,6 @@ describe('bundle confirmation', () => {
       const bundle = { mint: mint.publicKey.toBase58(), mintSecretKey: bs58.encode(mint.secretKey), transactions: [{ ...create, signers: [creator.publicKey.toBase58(), mint.publicKey.toBase58()] }, { ...buy, signers: [buyer.publicKey.toBase58()] }] };
       const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
         const method = JSON.parse(init.body as string).method;
-        if (method === 'simulateBundle') return new Response(JSON.stringify({ result: { summary: 'succeeded', transactionResults: [{ err: null }, { err: null }] } }));
         return new Response(JSON.stringify({ result: method === 'sendBundle' ? 'bundle-id' : { value: [null] } }), { status: 200 });
       });
       const connection = { getTransaction: vi.fn(async () => null), getAccountInfo: vi.fn() } as unknown as Connection;
@@ -52,7 +76,8 @@ describe('bundle confirmation', () => {
       expect(reserved).toBe(true);
       expect(savedId).toBe('bundle-id');
       expect(fetchMock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ method: 'POST' }));
-      expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).method).toBe('simulateBundle');
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).method).toBe('sendBundle');
+      expect(fetchMock.mock.calls.every(([, init]) => JSON.parse(init.body as string).method !== 'simulateBundle')).toBe(true);
       const sendPayload = fetchMock.mock.calls.map(call => JSON.parse(call[1].body as string)).find(payload => payload.method === 'sendBundle');
       expect(sendPayload.params[1]).toEqual({ encoding: 'base64' });
     } finally { now.mockRestore(); }

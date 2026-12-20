@@ -15,7 +15,7 @@ import type { LaunchWallet } from './wallets.js';
 // agent-payments dependency. Its published CommonJS entry works in Node.
 const { getBuyV3TokenAmountFromQuoteAmount, newBondingCurve, OnlinePumpSdk, PUMP_PROGRAM_ID, PUMP_SDK } = createRequire(import.meta.url)('@pump-fun/pump-sdk') as typeof import('@pump-fun/pump-sdk');
 
-export type LocalBundle = { mint: string; mintSecretKey: string; transactions: { transaction: string; signature: string; signers: string[] }[] };
+export type LocalBundle = { mint: string; mintSecretKey: string; blockhash?: string; refreshBlockhash?: () => Promise<LocalBundle>; transactions: { transaction: string; signature: string; signers: string[] }[] };
 export type LocalCreate = { mint: string; mintSecretKey: string; transaction: string };
 export type BundleBuilder = {
   startMintPool(): void;
@@ -137,13 +137,13 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
       const tipData = await tipResponse.json() as { result?: string[]; error?: unknown };
       if (!tipResponse.ok || tipData.error || !tipData.result?.length) throw new Error('Unable to fetch Jito tip account');
       const tipAccount = new PublicKey(tipData.result[Math.floor(Math.random() * tipData.result.length)]);
-      const [global, feeConfig, latest] = await Promise.all([sdk.fetchGlobal(), sdk.fetchFeeConfig(), connection.getLatestBlockhash(config.CONFIRMATION)]);
+      const [global, feeConfig] = await Promise.all([sdk.fetchGlobal(), sdk.fetchFeeConfig()]);
       const mint = await mintPool.take();
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const creatorBuy = buyers.find(wallet => wallet.publicKey === creator.publicKey);
       const creatorBuyInstructions: TransactionInstruction[] = [];
-      const transactions: LocalBundle['transactions'] = [];
+      const additionalInstructions: { wallet: LaunchWallet; instructions: TransactionInstruction[] }[] = [];
       let curve = { ...makeCurve(global, undefined, undefined, undefined, config.HOLDER_REWARDS), creator: creatorKey, isMayhemMode: false, isHolderReward: config.HOLDER_REWARDS };
       for (const wallet of buyers) {
         const quoteAmount = new BN(solToLamports(wallet.amountSol).toString());
@@ -151,13 +151,17 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
         if (quotedTokens.lten(0)) throw new Error('Bundle buy amount is too small');
         const buy = await offline.buyExactQuoteInV3Instructions({ bondingCurve: curve, associatedUserAccountInfo: null, mint: mint.publicKey, user: wallet.keypair.publicKey, amount: quotedTokens, quoteAmount, slippage: config.SLIPPAGE, tokenProgram: TOKEN_2022_PROGRAM_ID });
         if (wallet.publicKey === creator.publicKey) creatorBuyInstructions.push(...buy);
-        else { const tx = await compile(wallet.keypair.publicKey, latest.blockhash, latest.lastValidBlockHeight, buy, [wallet.keypair], config.PRIORITY_FEE, 400_000); transactions.push({ ...tx, signers: [wallet.publicKey] }); }
+        else additionalInstructions.push({ wallet, instructions: buy });
         const netQuote = quotedTokens.mul(curve.virtualQuoteReserves).div(curve.virtualTokenReserves.sub(quotedTokens)).addn(1);
         curve = { ...curve, virtualTokenReserves: curve.virtualTokenReserves.sub(quotedTokens), realTokenReserves: curve.realTokenReserves.sub(quotedTokens), virtualQuoteReserves: curve.virtualQuoteReserves.add(netQuote), realQuoteReserves: curve.realQuoteReserves.add(netQuote) };
       }
-      const createTx = await compile(creatorKey, latest.blockhash, latest.lastValidBlockHeight, [create, ...creatorBuyInstructions], [creator.keypair, mint], config.PRIORITY_FEE, creatorBuy ? 700_000 : 400_000, { account: tipAccount, lamports: tipLamports });
-      transactions.unshift({ ...createTx, signers: [creator.publicKey, mint.publicKey.toBase58()] });
-      return { mint: mint.publicKey.toBase58(), mintSecretKey: bs58.encode(mint.secretKey), transactions };
+      const refreshBlockhash = async (): Promise<LocalBundle> => {
+        const latest = await connection.getLatestBlockhash(config.CONFIRMATION);
+        const createTx = await compile(creatorKey, latest.blockhash, latest.lastValidBlockHeight, [create, ...creatorBuyInstructions], [creator.keypair, mint], config.PRIORITY_FEE, creatorBuy ? 700_000 : 400_000, { account: tipAccount, lamports: tipLamports });
+        const additional = await Promise.all(additionalInstructions.map(async ({ wallet, instructions }) => ({ ...await compile(wallet.keypair.publicKey, latest.blockhash, latest.lastValidBlockHeight, instructions, [wallet.keypair], config.PRIORITY_FEE, 400_000), signers: [wallet.publicKey] })));
+        return { mint: mint.publicKey.toBase58(), mintSecretKey: bs58.encode(mint.secretKey), blockhash: latest.blockhash, refreshBlockhash, transactions: [{ ...createTx, signers: [creator.publicKey, mint.publicKey.toBase58()] }, ...additional] };
+      };
+      return refreshBlockhash();
     }
   };
 }

@@ -42,9 +42,15 @@ export type SolanaClient = {
 
 export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION), sender?: SenderClient): SolanaClient {
   const callJito = async (method: string, params: unknown[]) => {
-    const response = await fetchImpl(`${config.JITO_URL.replace(/\/$/, '')}/api/v1/bundles`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-    const result = await response.json() as { result?: { value?: BundleStatus[] } | string; error?: { message?: string; code?: number } };
-    if (!response.ok || result.error) throw new Error(`Jito ${method} failed: ${result.error?.message ?? response.status}`);
+    let response: Response;
+    try {
+      response = await fetchImpl(`${config.JITO_URL.replace(/\/$/, '')}/api/v1/bundles`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(20_000) });
+    } catch (error) {
+      throw new Error(`Jito ${method} transport failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+    }
+    const result = await response.json().catch(() => null) as { result?: { value?: BundleStatus[] } | string; error?: { message?: string; code?: number } } | null;
+    if (!response.ok || result?.error) throw new Error(`Jito ${method} failed (HTTP ${response.status})${result?.error?.message ? `: ${result.error.message}` : ''}`);
+    if (!result) throw new Error(`Jito ${method} returned invalid JSON (HTTP ${response.status})`);
     return result.result;
   };
   return {
@@ -69,14 +75,16 @@ export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fet
     },
     checkBundle(submission) { return checkBundleOnChain(connection, submission); },
     async submitBundle(bundle, wallets, callbacks) {
+      let current = bundle;
+      for (let attempt = 0; attempt < 3; attempt++) {
       const mint = Keypair.fromSecretKey(bs58.decode(bundle.mintSecretKey));
-      if (mint.publicKey.toBase58() !== bundle.mint) throw new Error('Local mint key does not match mint');
+      if (mint.publicKey.toBase58() !== current.mint) throw new Error('Local mint key does not match mint');
       const expectedBuyers = wallets.filter(wallet => wallet.amountSol > 0);
       const creatorBuysInCreate = expectedBuyers.some(wallet => wallet.publicKey === wallets[0]?.publicKey);
-      if (bundle.transactions.length !== expectedBuyers.length + 1 - Number(creatorBuysInCreate)) throw new Error('Unexpected bundle transaction count');
+      if (current.transactions.length !== expectedBuyers.length + 1 - Number(creatorBuysInCreate)) throw new Error('Unexpected bundle transaction count');
       const additionalBuyers = expectedBuyers.filter(wallet => wallet.publicKey !== wallets[0]?.publicKey);
-      const signed = await Promise.all(bundle.transactions.map(async (entry, index) => {
-        const expected = index === 0 ? [wallets[0].publicKey, bundle.mint] : [additionalBuyers[index - 1].publicKey];
+      const signed = await Promise.all(current.transactions.map(async (entry, index) => {
+        const expected = index === 0 ? [wallets[0].publicKey, current.mint] : [additionalBuyers[index - 1].publicKey];
         if (!entry.signers || entry.signers.length !== expected.length || entry.signers.some(key => !expected.includes(key))) throw new Error('Bundle transaction signers do not match');
         if (!entry.signature || !entry.transaction) throw new Error('Bundle transaction was not signed during build');
         const wire = Buffer.from(entry.transaction, 'base64');
@@ -97,41 +105,19 @@ export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fet
         return { encoded: entry.transaction, signature: entry.signature };
       }));
       const signatures = signed.map(item => item.signature);
-      // Simulate the ordered bundle against one bank, preserving signatures and blockhashes.
-      type BundleSimulation = { summary?: unknown; transactionResults?: { err?: unknown; logs?: string[] }[] };
-      let simulation: BundleSimulation | { value?: BundleSimulation };
-      try {
-        simulation = await Promise.race([
-          (async () => {
-            const response = await fetchImpl(config.RPC_URL, {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              signal: AbortSignal.timeout(20_000),
-              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'simulateBundle', params: [{ encodedTransactions: signed.map(item => item.encoded) }, {
-            transactionEncoding: 'base64', skipSigVerify: true, replaceRecentBlockhash: true,
-            preExecutionAccountsConfigs: signed.map(() => null), postExecutionAccountsConfigs: signed.map(() => null)
-              }] })
-            });
-            const result = await response.json() as { result?: BundleSimulation | { value?: BundleSimulation }; error?: { message?: string } };
-            if (!response.ok || result.error) throw new Error(result.error?.message ?? `HTTP ${response.status}`);
-            return result.result ?? {};
-          })(),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('simulation timed out')), 20_000))
-        ]) as typeof simulation;
-      } catch (error) {
-        throw new Error(`Helius simulateBundle unavailable at ${config.RPC_URL}: ${error instanceof Error ? error.message : 'RPC request failed'}; bundle was not sent`);
+      if (current.blockhash && !(await connection.isBlockhashValid(current.blockhash, { commitment: config.CONFIRMATION })).value) {
+        if (!current.refreshBlockhash) throw new Error('Bundle blockhash expired before submission; bundle was not sent');
+        current = await current.refreshBlockhash();
+        continue;
       }
-      const value: BundleSimulation = ('value' in simulation ? simulation.value : simulation as BundleSimulation) ?? {};
-      if (value?.summary !== 'succeeded') throw new Error(`Bundle simulation failed: ${JSON.stringify(value)}; bundle was not sent`);
-      const failed = value.transactionResults?.findIndex(result => result.err != null) ?? -1;
-      if (failed >= 0) throw new Error(`Bundle simulation transaction ${failed + 1} failed: ${JSON.stringify(value.transactionResults![failed])}; bundle was not sent`);
-      callbacks.beforeSend(bundle.mint, signatures);
+      callbacks.beforeSend(current.mint, signatures);
       const bundleId = await callJito('sendBundle', [signed.map(item => item.encoded), { encoding: 'base64' }]);
       if (typeof bundleId !== 'string' || !bundleId) throw new Error('Jito did not return a bundle ID');
       callbacks.onBundleId(bundleId);
       const deadline = Date.now() + 60000;
       let lastJitoState: ReturnType<typeof parseJitoStatus> = 'pending';
       while (Date.now() < deadline) {
-        const chain = await checkBundleOnChain(connection, { mint: bundle.mint, signatures });
+        const chain = await checkBundleOnChain(connection, { mint: current.mint, signatures });
         if (chain === 'confirmed') return { bundleId, signatures };
         const status = await callJito('getBundleStatuses', [[bundleId]]);
         const entry = typeof status === 'object' ? status?.value?.[0] : null;
@@ -139,6 +125,8 @@ export function createSolanaClient(config: Config, fetchImpl: typeof fetch = fet
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
       throw new Error(lastJitoState === 'failed' ? 'Jito reported failure but on-chain confirmation remains inconclusive' : 'Bundle confirmation inconclusive; inspect saved submission before retrying');
+      }
+      throw new Error('Bundle blockhash expired repeatedly before submission; bundle was not sent');
     }
   };
 }

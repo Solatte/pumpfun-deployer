@@ -61,6 +61,29 @@ describe('deployment orchestration', () => {
     });
     await expect(deployer.deploy('pending', request)).rejects.toBeInstanceOf(SubmissionInconclusiveError);
   });
+  it('preserves the submission failure after signatures are reserved', async () => {
+    const second = Keypair.generate();
+    const idempotency = store();
+    let pending: ReturnType<IdempotencyStore['getSubmission']>;
+    idempotency.reserveSubmission = submission => { pending = submission; };
+    idempotency.getSubmission = () => pending;
+    const deployer = createDeployer(testConfig(), {
+      pinata: { uploadFile: vi.fn(async () => 'https://gateway/file') },
+      bundleBuilder: { build: vi.fn(async () => ({ mint: 'Mint', mintSecretKey: 'secret', transactions: [] })) },
+      solana: {
+        signAndSend: vi.fn(),
+        submitBundle: vi.fn(async (_bundle, _wallets, callbacks) => {
+          callbacks.beforeSend('Mint', ['create-signature', 'buy-signature']);
+          throw new Error('Jito sendBundle failed (HTTP 429)');
+        }),
+        checkBundle: vi.fn()
+      },
+      idempotency,
+      wallets: { snapshot: () => ({ mode: 'bundle', jitoTipSol: 0.0001, wallets: [wallet(0.1), { ...wallet(0.2), publicKey: second.publicKey.toBase58(), keypair: second }] }) }
+    });
+    await expect(deployer.deploy('rejected', request)).rejects.toThrow('Jito sendBundle failed (HTTP 429)');
+    expect(pending?.signatures).toEqual(['create-signature', 'buy-signature']);
+  });
   it('rejects an empty wallet configuration before uploading', async () => {
     const uploadFile = vi.fn();
     const deployer = createDeployer(testConfig(), {

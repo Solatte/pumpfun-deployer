@@ -28,8 +28,9 @@ export function requestHash(request: DeployRequest): string {
 }
 
 export class SubmissionInconclusiveError extends Error {
-  constructor(readonly submission: BundleSubmission) {
-    super('Bundle submission is unresolved; inspect saved signatures before retrying');
+  constructor(readonly submission: BundleSubmission, cause?: unknown) {
+    const detail = cause instanceof Error ? cause.message.replace(/([?&](?:api-key|uuid|token)=)[^&\s]+/gi, '$1[redacted]').slice(0, 500) : null;
+    super(`Bundle submission is unresolved${detail ? `: ${detail}` : ''}; inspect saved signatures before retrying`);
   }
 }
 
@@ -43,9 +44,9 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
   const defaultBuilder = createPumpBundleBuilder(config);
   const bundleBuilder = deps.bundleBuilder ?? defaultBuilder;
   const singleBuilder = deps.singleBuilder ?? defaultBuilder;
-  defaultBuilder.startMintPool();
   const inFlight = new Map<string, { requestHash: string; promise: Promise<DeployResult> }>();
   return {
+    startMintPool() { defaultBuilder.startMintPool(); },
     logRequest(audit: RequestAudit): void {
       deps.idempotency.logRequest(audit);
     },
@@ -106,7 +107,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
             });
           } catch (error) {
             const pending = deps.idempotency.getSubmission(key);
-            if (pending) throw new SubmissionInconclusiveError(pending);
+            if (pending) throw new SubmissionInconclusiveError(pending, error);
             throw error;
           }
           result = completedBundle(deps.idempotency.getSubmission(key)!);
@@ -120,7 +121,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
             }, creatorBuysAtCreation ? settings.jitoTipSol : undefined);
           } catch (error) {
             const pending = deps.idempotency.getSubmission(key);
-            if (pending) throw new SubmissionInconclusiveError(pending);
+            if (pending) throw new SubmissionInconclusiveError(pending, error);
             throw error;
           }
           result = { mint: created.mint, signature, metadataUri, tokenUrl: `https://pump.fun/${created.mint}`, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0, idempotencyKey: key };

@@ -4,6 +4,8 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:
 import Database from 'better-sqlite3';
 import { Keypair } from '@solana/web3.js';
 import bs58 from 'bs58';
+import { mnemonicToSeedSync, validateMnemonic } from 'bip39';
+import { derivePath } from 'ed25519-hd-key';
 import type { Config } from './config.js';
 import { createSellStore } from './sells.js';
 
@@ -18,7 +20,16 @@ export function parseKeypair(secret: string): Keypair {
   }
 }
 
+export function deriveWalletKeypair(mnemonic: string, index: number): Keypair {
+  if (!validateMnemonic(mnemonic.trim())) throw new Error('WALLET_SEED_PHRASE must be a valid BIP-39 mnemonic');
+  if (!Number.isSafeInteger(index) || index < 0 || index > 2_147_483_647) throw new Error('Invalid wallet derivation index');
+  const seed = mnemonicToSeedSync(mnemonic.trim());
+  const derived = derivePath(`m/44'/501'/${index}'/0'`, seed.toString('hex'));
+  return Keypair.fromSeed(derived.key);
+}
+
 export function createWalletStore(config: Config) {
+  if (!validateMnemonic(config.WALLET_SEED_PHRASE.trim())) throw new Error('WALLET_SEED_PHRASE must be a valid BIP-39 mnemonic');
   fs.mkdirSync(config.DATA_DIR, { recursive: true, mode: 0o700 });
   const db = new Database(path.join(config.DATA_DIR, 'deployer.sqlite'));
   fs.chmodSync(path.join(config.DATA_DIR, 'deployer.sqlite'), 0o600);
@@ -26,6 +37,15 @@ export function createWalletStore(config: Config) {
   db.exec('CREATE TABLE IF NOT EXISTS launch_settings (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, jito_tip_sol REAL NOT NULL)');
   db.exec("INSERT OR IGNORE INTO launch_settings VALUES (1, 'single', 0.0001)");
   db.exec('CREATE TABLE IF NOT EXISTS wallets (position INTEGER PRIMARY KEY, public_key TEXT NOT NULL UNIQUE, secret BLOB NOT NULL, amount_sol REAL NOT NULL)');
+  if (!(db.pragma('table_info(wallets)') as { name: string }[]).some(column => column.name === 'derivation_index')) db.exec('ALTER TABLE wallets ADD COLUMN derivation_index INTEGER');
+  db.exec('CREATE TABLE IF NOT EXISTS wallet_generation (id INTEGER PRIMARY KEY CHECK (id = 1), generated_count INTEGER NOT NULL)');
+  db.exec('INSERT OR IGNORE INTO wallet_generation VALUES (1, 0)');
+  db.exec('CREATE TABLE IF NOT EXISTS wallet_migration (id INTEGER PRIMARY KEY CHECK (id = 1), initialized INTEGER NOT NULL)');
+  if (!db.prepare('SELECT 1 FROM wallet_migration WHERE id = 1').get()) {
+    // Start the seed-derived wallet set cleanly while retaining deployment and trade history.
+    db.exec('DELETE FROM wallets');
+    db.prepare('INSERT INTO wallet_migration VALUES (1, 1)').run();
+  }
   const walletColumns = db.pragma('table_info(wallets)') as { name: string }[];
   if (!walletColumns.some(column => column.name === 'sell_hold_seconds')) db.exec('ALTER TABLE wallets ADD COLUMN sell_hold_seconds INTEGER NOT NULL DEFAULT 0');
   if (!walletColumns.some(column => column.name === 'sell_start_delay_seconds')) db.exec('ALTER TABLE wallets ADD COLUMN sell_start_delay_seconds INTEGER NOT NULL DEFAULT 0');
@@ -52,8 +72,8 @@ export function createWalletStore(config: Config) {
     decipher.setAuthTag(blob.subarray(blob.length - 16));
     return Buffer.concat([decipher.update(blob.subarray(12, -16)), decipher.final()]);
   };
-  type Row = { position: number; public_key: string; secret: Buffer; amount_sol: number; buy_delay_seconds: number; sell_hold_seconds: number; sell_start_delay_seconds: number; sell_percent: number; sell_duration_seconds: number; sell_count: number; sell_enabled: number };
-  const rows = () => db.prepare('SELECT position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled FROM wallets ORDER BY position').all() as Row[];
+  type Row = { position: number; public_key: string; secret: Buffer; derivation_index: number | null; amount_sol: number; buy_delay_seconds: number; sell_hold_seconds: number; sell_start_delay_seconds: number; sell_percent: number; sell_duration_seconds: number; sell_count: number; sell_enabled: number };
+  const rows = () => db.prepare('SELECT position, public_key, secret, derivation_index, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled FROM wallets ORDER BY position').all() as Row[];
   const writeRows = db.transaction((items: Row[]) => {
     db.prepare('DELETE FROM wallets').run();
     const insert = db.prepare('INSERT INTO wallets (position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
@@ -62,47 +82,48 @@ export function createWalletStore(config: Config) {
   const amount = (value: number) => {
     if (!Number.isFinite(value) || value < 0) throw new Error('Buy amount must be a nonnegative SOL number');
   };
+  const generatedCount = () => (db.prepare('SELECT generated_count FROM wallet_generation WHERE id = 1').get() as { generated_count: number }).generated_count;
+  const addDerived = db.transaction((count: number) => {
+    if (!Number.isSafeInteger(count) || count < 1 || count > 10_000) throw new Error('Wallet count must be between 1 and 10000');
+    const start = generatedCount();
+    if (start + count > 2_147_483_648) throw new Error('Wallet derivation index limit reached');
+    const insert = db.prepare('INSERT INTO wallets (position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, 1, 0)');
+    const publicKeys: string[] = [];
+    for (let index = start; index < start + count; index++) {
+      const keypair = deriveWalletKeypair(config.WALLET_SEED_PHRASE, index);
+      insert.run(index + 1, keypair.publicKey.toBase58(), encrypt(keypair.secretKey));
+      db.prepare('UPDATE wallets SET derivation_index = ? WHERE position = ?').run(index, index + 1);
+      publicKeys.push(keypair.publicKey.toBase58());
+    }
+    db.prepare('UPDATE wallet_generation SET generated_count = ? WHERE id = 1').run(start + count);
+    return publicKeys;
+  });
+  const savedCount = generatedCount();
+  const existingIndexes = new Set(rows().map(row => row.position - 1));
+  for (let index = 0; index < savedCount; index++) {
+    if (existingIndexes.has(index)) continue;
+    const keypair = deriveWalletKeypair(config.WALLET_SEED_PHRASE, index);
+    db.prepare('INSERT OR IGNORE INTO wallets (position, public_key, secret, derivation_index, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 1, 0)').run(index + 1, keypair.publicKey.toBase58(), encrypt(keypair.secretKey), index);
+  }
   return {
     list() { return rows().map(({ position, public_key, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_count, sell_enabled }) => ({ position, publicKey: public_key, amountSol: amount_sol, buyDelaySeconds: buy_delay_seconds, sellDurationSeconds: sell_hold_seconds, sellStartDelaySeconds: sell_start_delay_seconds, sellCount: sell_count, sellEnabled: sell_enabled === 1 })); },
     snapshot(): LaunchSettings {
       const settings = db.prepare('SELECT mode, jito_tip_sol FROM launch_settings WHERE id = 1').get() as { mode: 'single' | 'bundle'; jito_tip_sol: number };
       const wallets = rows().map(row => {
-        const keypair = Keypair.fromSecretKey(decrypt(row.secret));
+        const keypair = row.derivation_index === null ? Keypair.fromSecretKey(decrypt(row.secret)) : deriveWalletKeypair(config.WALLET_SEED_PHRASE, row.derivation_index);
         if (keypair.publicKey.toBase58() !== row.public_key) throw new Error('Wallet configuration is corrupt');
         return { publicKey: row.public_key, keypair, amountSol: row.amount_sol, buyDelaySeconds: row.buy_delay_seconds, sellHoldSeconds: row.sell_hold_seconds, sellStartDelaySeconds: row.sell_start_delay_seconds, sellPercent: row.sell_percent, sellDurationSeconds: row.sell_hold_seconds, sellCount: row.sell_count, sellEnabled: row.sell_enabled === 1 };
       });
       return { mode: settings.mode, jitoTipSol: settings.jito_tip_sol, wallets };
     },
     settings() { return db.prepare('SELECT mode, jito_tip_sol AS jitoTipSol FROM launch_settings WHERE id = 1').get() as { mode: 'single' | 'bundle'; jitoTipSol: number }; },
+    generate: addDerived,
     add(secret: string, amountSol: number) {
       amount(amountSol);
-      const items = rows();
       const keypair = parseKeypair(secret);
-      const publicKey = keypair.publicKey.toBase58();
-      if (items.some(item => item.public_key === publicKey)) throw new Error('Wallet already configured');
-      items.push({ position: items.length + 1, public_key: publicKey, secret: encrypt(keypair.secretKey), amount_sol: amountSol, buy_delay_seconds: 0, sell_hold_seconds: 0, sell_start_delay_seconds: 0, sell_percent: 0, sell_duration_seconds: 0, sell_count: 1, sell_enabled: 0 });
-      writeRows(items);
-      return publicKey;
-    },
-    remove(position: number) {
-      const items = rows();
-      if (items.length <= 1) throw new Error('Cannot remove the last wallet');
-      if (!Number.isInteger(position) || position < 1 || position > items.length) throw new Error('Invalid wallet position');
-      const removed = items.splice(position - 1, 1)[0];
-      db.transaction(() => {
-        writeRows(items);
-        if (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sell_jobs'").get()) {
-          db.prepare("UPDATE sell_jobs SET state = 'cancelled' WHERE wallet_public_key = ? AND state IN ('awaiting_buy', 'scheduled', 'building', 'checking_balance', 'cleanup_building')").run(removed.public_key);
-          if ((db.pragma('table_info(sell_jobs)') as { name: string }[]).some(column => column.name === 'cancel_after_confirmation')) db.prepare("UPDATE sell_jobs SET cancel_after_confirmation = 1 WHERE wallet_public_key = ? AND state = 'submitted'").run(removed.public_key);
-        }
-        if (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'buy_jobs'").get()) db.prepare("UPDATE buy_jobs SET state = 'cancelled' WHERE wallet_public_key = ? AND state IN ('awaiting_create', 'scheduled', 'building')").run(removed.public_key);
-      })();
-    },
-    move(from: number, to: number) {
-      const items = rows();
-      if (![from, to].every(value => Number.isInteger(value) && value >= 1 && value <= items.length)) throw new Error('Invalid wallet position');
-      items.splice(to - 1, 0, items.splice(from - 1, 1)[0]);
-      writeRows(items);
+      const position = (db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS next FROM wallets').get() as { next: number }).next;
+      db.prepare('INSERT INTO wallets (position, public_key, secret, amount_sol, buy_delay_seconds, sell_hold_seconds, sell_start_delay_seconds, sell_percent, sell_duration_seconds, sell_count, sell_enabled) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 1, 0)').run(position, keypair.publicKey.toBase58(), encrypt(keypair.secretKey), amountSol);
+      return keypair.publicKey.toBase58();
     },
     setAmount(position: number, amountSol: number) {
       amount(amountSol);

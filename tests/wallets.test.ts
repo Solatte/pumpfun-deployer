@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { Keypair } from '@solana/web3.js';
-import bs58 from 'bs58';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createWalletStore } from '../src/wallets.js';
+import { createWalletStore, deriveWalletKeypair } from '../src/wallets.js';
 import { createSellStore, SELL_JOBS_SCHEMA } from '../src/sells.js';
 import Database from 'better-sqlite3';
 import { testConfig } from './test-helpers.js';
 
 describe('wallet configuration', () => {
+  it('rejects invalid recovery phrases before touching wallet storage', () => {
+    expect(() => deriveWalletKeypair('not a valid phrase', 0)).toThrow('WALLET_SEED_PHRASE must be a valid BIP-39 mnemonic');
+    expect(() => deriveWalletKeypair(testConfig().WALLET_SEED_PHRASE, -1)).toThrow('Invalid wallet derivation index');
+  });
   it('disables legacy rules and cancels unsent jobs on migration', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-wallet-upgrade-'));
     try {
@@ -21,7 +24,7 @@ describe('wallet configuration', () => {
       db.prepare("INSERT INTO sell_jobs (idempotency_key, mint, wallet_public_key, buy_signature, state, sell_signature) VALUES ('sent', 'mint', 'wallet', 'buy2', 'submitted', 'signature')").run();
       db.close();
       const wallets = createWalletStore(testConfig({ DATA_DIR: dir }));
-      expect(wallets.list()[0]).toMatchObject({ sellEnabled: false });
+      expect(wallets.list()).toEqual([]);
       const sells = createSellStore(dir);
       expect(sells.list().map(job => job.state)).toEqual(['submitted', 'cancelled']);
       expect(sells.list()[0].cancelAfterConfirmation).toBe(1);
@@ -29,19 +32,17 @@ describe('wallet configuration', () => {
       expect(sells.list()[0].state).toBe('cancelled');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
-  it('starts empty, encrypts keys, and maintains wallet order', () => {
+  it('derives deterministic wallets, appends positions, and stores no seed phrase', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-wallet-test-'));
     try {
       const store = createWalletStore(testConfig({ DATA_DIR: dir }));
       expect(store.list()).toEqual([]);
-      const keys = Array.from({ length: 6 }, () => Keypair.generate());
-      keys.forEach((key, i) => store.add(bs58.encode(key.secretKey), i === 2 ? 0 : i + 0.1));
+      const keys = store.generate(6);
       expect(store.list()).toHaveLength(6);
-      expect(() => store.add(bs58.encode(keys[0].secretKey), 1)).toThrow();
-      store.move(2, 1);
-      expect(store.snapshot().wallets[0].publicKey).toBe(keys[1].publicKey.toBase58());
-      store.move(6, 2);
-      expect(store.snapshot().wallets[1].publicKey).toBe(keys[5].publicKey.toBase58());
+      expect(keys[0]).toBe(deriveWalletKeypair(testConfig().WALLET_SEED_PHRASE, 0).publicKey.toBase58());
+      expect(new Set(keys).size).toBe(6);
+      expect((store as any).move).toBeUndefined();
+      expect((store as any).remove).toBeUndefined();
       store.setSell(1, 60, 4);
       store.setSellHold(1, 300);
       expect(store.list()[0]).toMatchObject({ sellStartDelaySeconds: 300, sellDurationSeconds: 60, sellCount: 4, sellEnabled: true });
@@ -64,14 +65,15 @@ describe('wallet configuration', () => {
       expect(store.list()[0]).toMatchObject({ sellEnabled: false, sellStartDelaySeconds: 0 });
       store.setAmount(2, 0);
       expect(store.snapshot().wallets[1].amountSol).toBe(0);
-      store.remove(6);
-      expect(store.list().map(item => item.position)).toEqual([1, 2, 3, 4, 5]);
+      const more = store.generate(1);
+      expect(more).toHaveLength(1);
+      expect(store.list().map(item => item.position)).toEqual([1, 2, 3, 4, 5, 6, 7]);
       store.setMode('bundle');
       store.setTip(0.04);
       expect(createWalletStore(testConfig({ DATA_DIR: dir })).settings()).toEqual({ mode: 'bundle', jitoTipSol: 0.04 });
       const dbBytes = fs.readFileSync(path.join(dir, 'deployer.sqlite'));
-      expect(dbBytes.includes(keys[0].secretKey)).toBe(false);
-      expect(dbBytes.includes(Buffer.from(bs58.encode(keys[0].secretKey)))).toBe(false);
+      expect(dbBytes.includes(Buffer.from(testConfig().WALLET_SEED_PHRASE))).toBe(false);
+      expect(store.snapshot().wallets.map(wallet => wallet.publicKey)).toEqual([...keys, ...more]);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

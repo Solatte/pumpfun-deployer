@@ -5,6 +5,7 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   AUTHORIZATION_KEY: z.string().min(16),
   WALLET_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/, 'must be 32 bytes as 64 hex characters'),
+  WALLET_SEED_PHRASE: z.string().min(1),
   RPC_URL: z.string().url(),
   PUMP_BUNDLE_ALT: z.string().optional(),
   PINATA_JWT: z.string().min(1),

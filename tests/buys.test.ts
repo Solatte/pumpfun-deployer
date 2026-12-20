@@ -118,18 +118,14 @@ describe('durable delayed buys', () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('cancels pending buys when a wallet is removed', () => {
+  it('does not expose wallet removal', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pump-buy-test-'));
     try {
       const config = testConfig({ DATA_DIR: dir });
       const wallets = createWalletStore(config);
       const first = Keypair.generate();
       const second = Keypair.generate();
-      wallets.add(bs58.encode(first.secretKey), 0);
-      wallets.add(bs58.encode(second.secretKey), 0.1);
-      createIdempotencyStore(dir).reserveSubmission({ key: 'launch', requestHash: 'hash', mint: 'mint', signatures: ['create'], metadataUri: 'uri', buyAmountSol: 0 }, [], [{ walletPublicKey: second.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 60, sellPercent: 0 }]);
-      wallets.remove(2);
-      expect(createBuyStore(dir).list()[0].state).toBe('cancelled');
+      expect((wallets as any).remove).toBeUndefined();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
   it('keeps a signed buy after broadcast uncertainty and never builds a replacement', async () => {

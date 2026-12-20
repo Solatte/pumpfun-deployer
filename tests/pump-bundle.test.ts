@@ -27,9 +27,10 @@ function fixture(extraInstruction?: TransactionInstruction) {
     quote,
     curve: () => ({ virtualTokenReserves: new BN(1_000_000_000), realTokenReserves: new BN(1_000_000_000), virtualQuoteReserves: new BN(1_000_000_000), realQuoteReserves: new BN(0), tokenTotalSupply: new BN(1_000_000_000) })
   };
-  const connection: any = { getLatestBlockhash: vi.fn(async () => ({ blockhash: Keypair.generate().publicKey.toBase58() })) };
+  const connection: any = { getLatestBlockhash: vi.fn(async () => ({ blockhash: Keypair.generate().publicKey.toBase58() })), isBlockhashValid: vi.fn(async () => ({ value: true })) };
   const fetchTip = vi.fn(async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] })));
-  return { builder: createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter), create, buy, quote, connection, fetchTip };
+  const mintPool = { start() {}, async take() { return Keypair.generate(); } };
+  return { builder: createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter, mintPool), create, buy, quote, connection, fetchTip };
 }
 
 function v1Instructions(encoded: string) {
@@ -39,12 +40,25 @@ function v1Instructions(encoded: string) {
 }
 
 describe('local Pump SDK creation bundle', () => {
-  it('searches candidates until the mint address ends in pump', () => {
-    const matches = Keypair.generate();
-    const candidates = [Keypair.generate(), matches];
-    const generate = vi.fn(() => candidates.shift()!);
-    expect(generatePumpMint(generate)).toBe(matches);
+  it('searches candidates until the mint address ends in pump', async () => {
+    const matches = { publicKey: { toBase58: () => 'abc-pump' } } as any;
+    const candidates = [{ publicKey: { toBase58: () => 'not-yet' } }, matches];
+    const generate = vi.fn(() => candidates.shift()! as any);
+    expect(await generatePumpMint(generate)).toBe(matches);
     expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+  it('fetches the bundle blockhash only after mint generation and instruction building', async () => {
+    const creator = wallet(0.1);
+    const { connection, fetchTip } = fixture();
+    const order: string[] = [];
+    const mintPool = { start() {}, async take() { order.push('mint'); return Keypair.generate(); } };
+    connection.getLatestBlockhash.mockImplementation(async () => { order.push('blockhash'); return { blockhash: Keypair.generate().publicKey.toBase58(), lastValidBlockHeight: 1 }; });
+    const create = async ({ mint, user }: any) => { order.push('instructions'); return new TransactionInstruction({ programId: PUMP_PROGRAM_ID, keys: [{ pubkey: mint, isSigner: true, isWritable: true }, { pubkey: user, isSigner: true, isWritable: true }], data: Buffer.from([1]) }); };
+    const adapter: any = { online: { fetchGlobal: async () => ({}), fetchFeeConfig: async () => ({}) }, offline: { createV2Instruction: create, buyExactQuoteInV3Instructions: async () => [] }, quote: () => new BN(1), curve: () => ({ virtualTokenReserves: new BN(100), realTokenReserves: new BN(100), virtualQuoteReserves: new BN(100), realQuoteReserves: new BN(0), tokenTotalSupply: new BN(100) }) };
+    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter, mintPool);
+    await builder.build({ name: 'Token', symbol: 'TKN', uri: 'uri', creator, buyers: [creator], jitoTipSol: 0.0001 });
+    expect(order).toEqual(['mint', 'instructions', 'blockhash']);
   });
 
   it('builds ordered exact-SOL buys, one blockhash, priority instructions, and one Jito tip', async () => {
@@ -101,7 +115,7 @@ describe('local Pump SDK creation bundle', () => {
     };
     const connection: any = { getLatestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58() }) };
     const fetchTip = async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] }));
-    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter);
+    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter, { start() {}, async take() { return Keypair.generate(); } });
     const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', creator, buyers: [creator], jitoTipSol: 0.0001 });
     expect(result.transactions).toHaveLength(1);
     const instructions = result.transactions.map(entry => v1Instructions(entry.transaction));
@@ -141,7 +155,7 @@ describe('local Pump SDK creation bundle', () => {
     };
     const connection: any = { getLatestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58() }) };
     const fetchTip = async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] }));
-    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter);
+    const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter, { start() {}, async take() { return Keypair.generate(); } });
     const result = await builder.build({ name: 'Circus Charlie', symbol: 'CCHARLIE', uri: `https://gateway.pinata.cloud/ipfs/${'b'.repeat(59)}`, creator, buyers, jitoTipSol: 0.0001 });
     expect(result.transactions).toHaveLength(4);
     const transactions = result.transactions.map(entry => getTransactionDecoder().decode(Buffer.from(entry.transaction, 'base64')));

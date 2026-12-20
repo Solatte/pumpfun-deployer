@@ -59,6 +59,7 @@ export function createApp(config: Config, startWorker = false) {
     wallets
   });
   if (startWorker) {
+    deployer.startMintPool();
     createDeployQueueWorker(config, queue, deployer, idempotency, solana).start();
     const sells = createSellStore(config.DATA_DIR);
     createBuyWorker(config, createBuyStore(config.DATA_DIR), wallets, trades, sells).start();
