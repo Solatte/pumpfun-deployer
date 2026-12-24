@@ -29,6 +29,10 @@ export function createFeeSweeper(config: Config, wallets: Pick<WalletStore, 'sna
       const sdk = new OnlinePumpSdk(connection);
       const results: unknown[] = [];
       for (const mintText of mints()) {
+        const payoutDb = new Database(`${config.DATA_DIR}/deployer.sqlite`, { readonly: true });
+        let enrolled = false;
+        try { if (payoutDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mints'").get()) enrolled = !!payoutDb.prepare('SELECT 1 FROM mints WHERE mint=?').get(mintText); } finally { payoutDb.close(); }
+        if (enrolled) { results.push({ mint: mintText, state: 'skipped', reason: 'Managed by payout scheduler' }); continue; }
         try {
           const mint = new PublicKey(mintText);
           let instructions: any[];

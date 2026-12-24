@@ -19,6 +19,14 @@ const envSchema = z.object({
   MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(5 * 1024 * 1024),
   CONFIRMATION: z.enum(['processed', 'confirmed', 'finalized']).default('confirmed'),
   DEPLOY_INTERVAL_SECONDS: z.coerce.number().int().positive().default(120),
+  PAYOUT_CLAIM_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(1440).default(60),
+  PAYOUT_DISBURSE_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(1440).default(60),
+  PUMPFOMO_API_KEY: z.string().optional(),
+  PAYOUT_WORKERS: z.coerce.number().int().min(1).max(5).default(2),
+  PAYOUT_RPC_RPS: z.coerce.number().positive().max(20).default(2),
+  PAYOUT_DEX_RPS: z.coerce.number().positive().max(5).default(5),
+  PAYOUT_PUMPFOMO_RPS: z.coerce.number().positive().max(10).default(1),
+  PROJECT_VAULT: z.string().optional(),
   DATA_DIR: z.string().default('./data')
 });
 
@@ -29,5 +37,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!result.success) {
     throw new Error(`Invalid environment configuration: ${result.error.issues.map((issue) => issue.path.join('.') + ' ' + issue.message).join('; ')}`);
   }
+  if (Boolean(result.data.PUMPFOMO_API_KEY) !== Boolean(result.data.PROJECT_VAULT)) throw new Error('PUMPFOMO_API_KEY and PROJECT_VAULT must be configured together');
   return { ...result.data, PINATA_GATEWAY: result.data.PINATA_GATEWAY.replace(/\/$/, '') };
 }

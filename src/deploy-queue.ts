@@ -89,6 +89,7 @@ export function createDeployQueueStore(dataDir: string) {
       const row = rowById.get(id) as Row | undefined;
       return row ? visible(row) : undefined;
     },
+    confirmedMints(since: number): string[] { return (db.prepare("SELECT result_json FROM deploy_jobs WHERE state='confirmed' AND result_json IS NOT NULL AND updated_at>=?").all(since) as { result_json: string }[]).flatMap(row => { try { const mint=(JSON.parse(row.result_json) as DeployResult).mint; return mint ? [mint] : []; } catch { return []; } }); },
     getByKey(key: string): DeployJob | undefined {
       const row = rowByKey.get(key) as Row | undefined;
       return row ? visible(row) : undefined;

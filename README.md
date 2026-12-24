@@ -48,7 +48,7 @@ Set `HOLDER_REWARDS=true` to create holder-rewards coins so creator-fee proceeds
 
 Set `REQUIRE_PUMP_SUFFIX=false` to use a newly generated mint keypair immediately for both single and bundle launches. The default `true` keeps searching for an address ending in `pump`. The suffix search code remains available; change this environment variable and restart the service to switch modes. A mint without the suffix can still be used for the Pump creation flow.
 
-`POST /api/fees/sweep` sweeps and distributes fees for every token recorded by the deployer, using wallet 1 as payer and signer. It returns per-token signatures and failures; requests are serialized to prevent concurrent sweeps.
+`POST /api/fees/sweep` sweeps and distributes fees for legacy tokens recorded by the deployer; enrolled payout mints are skipped, using wallet 1 as payer and signer. It returns per-token signatures and failures; requests are serialized to prevent concurrent sweeps.
 
 ```sh
 npm run config -- buys list
@@ -118,3 +118,17 @@ npm run build
 ```
 
 `npm run lint` runs the TypeScript type check. Tests and builds use mocked or locally compiled transactions; they do not submit live token launches or trades.
+
+## Integrated fee payouts
+
+Set `PUMPFOMO_API_KEY` and `PROJECT_VAULT` to enable the payout worker. `PROJECT_VAULT` is a Solana public address. `PAYOUT_CLAIM_INTERVAL_MINUTES` and `PAYOUT_DISBURSE_INTERVAL_MINUTES` default to 60; these intervals are saved when a new mint is enrolled. Wallet 1 pays for and signs Pump fee-sharing setup. The per-mint game-wallet secret is encrypted with `WALLET_ENCRYPTION_KEY` in `data/deployer.sqlite`.
+
+Newly confirmed launches are enrolled automatically. Setup may take several worker cycles while signed transactions confirm; inspect `GET /api/deploy/:jobId` for the separate payout status. Earlier launches are not automatically enrolled. To recover one, call `POST /api/payouts/enroll` with `{ "mint": "..." }`. An active enrollment returns `skipped`; a pending enrollment resumes setup. The mint must be a SOL-paired Pump mint owned by wallet 1. Graduated mints wait until their canonical PumpSwap pool is visible before setup continues.
+
+Authenticated payout endpoints: `GET /api/payouts/queue`, `GET /api/payouts/:mint`, `POST /api/payouts/:mint/pause`, `POST /api/payouts/:mint/resume`, and `GET /api/payouts/:mint/transactions?limit=50&before=<id>`. The transaction list is newest first and includes claim market-cap snapshots, recipients, amounts in lamports, signatures, and retry states. The queue endpoint reports depth, oldest due time, retries, and provider errors. Each mint response includes pending payment states. Confirmed failed transfers can be retried with a new recorded attempt; unknown transaction outcomes are held for review rather than replaced with a new payment. After fixing PumpFomo credentials or credits, call the mint resume endpoint to wake blocked provider jobs.
+
+Only per-mint fees that accrue after the on-chain sharing config is active enter the payout system. Claims use DexScreener's Pump SOL market cap: game wallet 30% below $20,000, 40% from $20,000 through $200,000, and 50% above $200,000. The remaining share goes to `PROJECT_VAULT`. Completed callout windows pay distinct posting wallets equally; empty windows pay `PROJECT_VAULT`. Each payout window is checked against PumpFomo’s paginated per-coin callouts API. If a complete response is unavailable, the window waits for retry.
+
+Payout work uses two workers by default (`PAYOUT_WORKERS`), with one active financial job per mint. Its own Helius RPC calls are paced to `PAYOUT_RPC_RPS=2`; DexScreener calls use `PAYOUT_DEX_RPS=5`; PumpFomo uses `PAYOUT_PUMPFOMO_RPS=1`. These limits are per deployer process and leave capacity for launch and trading traffic on a shared Helius key. HTTP 429 responses honor `Retry-After`; temporary failures retry with backoff. Run one deployer process for this configuration.
+
+At the end of each payout interval the worker reserves the game funds available for that window. A zero amount closes immediately without a PumpFomo request. An incomplete callout read keeps that reservation until the read succeeds. Later claims cannot enlarge an earlier window. If the reserved amount is positive but smaller than the number of distinct eligible wallets in lamports, the amount carries into the next window.

@@ -1,0 +1,112 @@
+import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Keypair } from '@solana/web3.js';
+import { gameBps, equalShares, selectMarketCap, splitLamports } from '../src/payout-logic.js';
+import { openStore } from '../src/payout-store.js';
+import { createService } from '../src/payout-service.js';
+
+describe('integrated payout ledger', () => {
+  it('uses exact tier boundaries and deterministic shares', () => {
+    expect([19999, 20000, 200000, 200001].map(gameBps)).toEqual([3000, 4000, 4000, 5000]);
+    expect(splitLamports(101n, 3000)).toEqual({ game: 30n, personal: 71n });
+    expect(equalShares(10n, ['B', 'A', 'A', 'C'])).toEqual([
+      { wallet: 'A', lamports: 4n }, { wallet: 'B', lamports: 3n }, { wallet: 'C', lamports: 3n }
+    ]);
+  });
+  it('rejects missing market cap and unrelated pairs', () => {
+    const mint = 'mint';
+    const pair = { chainId: 'solana', dexId: 'pumpfun', baseToken: { address: mint }, quoteToken: { address: 'So11111111111111111111111111111111111111112' }, marketCap: 20000, pairAddress: 'pair' };
+    expect(selectMarketCap([pair], mint).marketCap).toBe(20000);
+    expect(() => selectMarketCap([{ ...pair, marketCap: null }], mint)).toThrow();
+    expect(() => selectMarketCap([{ ...pair, baseToken: { address: 'other' } }], mint)).toThrow();
+  });
+  it('uses PumpFomo callouts and holds an incomplete response', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deployer-pumpfomo-'));
+    try {
+      const store = openStore(dir, '04'.repeat(32));
+      const mint = Keypair.generate().publicKey.toBase58();
+      const caller = Keypair.generate().publicKey.toBase58();
+      store.register(mint, 60, 60); store.activate(mint, null);
+      store.addPool(mint, 10n);
+      const row = store.get(mint), end = row.next_payout;
+      const payer = Keypair.generate();
+      let fetchedAt = new Date(end - 1).toISOString();
+      const fetchImpl = async (url: URL) => ({ ok: true, json: async () => ({
+        data: { callouts: [{ calloutId: 'call-1', coinMint: mint, userId: caller, createdAt: end - 10 }], nextPageToken: '' },
+        meta: { fetchedAt }
+      }) });
+      const wallets = { snapshot: () => ({ wallets: [{ keypair: payer }] }) };
+      const connection = { getLatestBlockhash: async () => ({ blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 999 }), getSignatureStatuses: async () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }) };
+      const service = createService({ RPC_URL: 'http://localhost:8899', PROJECT_VAULT: Keypair.generate().publicKey.toBase58(), PUMPFOMO_API_KEY: 'pf_live_test' }, store, wallets, { fetchImpl, connection });
+      await expect(service.payout(mint)).rejects.toThrow('predates payout window');
+      expect(store.get(mint).next_payout).toBe(end);
+      fetchedAt = new Date(end + 1).toISOString();
+      await service.payout(mint);
+      expect(store.wallets(mint, row.last_payout_end, end)).toEqual([caller]);
+      expect(store.get(mint).last_payout_end).toBe(end);
+      store.db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('reconciles a saved signature without sending a replacement', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deployer-recovery-'));
+    try {
+      const store = openStore(dir, '03'.repeat(32));
+      const mint = Keypair.generate().publicKey.toBase58();
+      store.register(mint, 60, 60);
+      const id = store.event(mint, 'personal', Keypair.generate().publicKey.toBase58(), 100n, 'signed');
+      store.db.prepare('UPDATE transfers SET signature=?,signed_tx=?,last_valid_height=? WHERE id=?').run('saved-signature', Buffer.from('bytes'), 99, id);
+      let broadcasts = 0;
+      const payer = Keypair.generate();
+      const connection = { getSignatureStatuses: async () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }), sendRawTransaction: async () => { broadcasts++; } };
+      const wallets = { snapshot: () => ({ wallets: [{ keypair: payer }] }) };
+      const service = createService({ RPC_URL: 'http://localhost:8899', PROJECT_VAULT: Keypair.generate().publicKey.toBase58() }, store, wallets, { connection });
+      await service.reconcilePending();
+      expect(store.tx(id).status).toBe('confirmed');
+      expect(broadcasts).toBe(0);
+      store.db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('keeps incomplete windows open and tracks independent schedules', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deployer-windows-'));
+    try {
+      const store = openStore(dir, '02'.repeat(32));
+      const mint = Keypair.generate().publicKey.toBase58();
+      store.register(mint, 20, 60);
+      store.activate(mint, null);
+      const first = store.get(mint);
+      expect(first.next_payout - first.last_payout_end).toBe(60 * 60_000);
+      expect(first.next_claim - first.last_payout_end).toBe(20 * 60_000);
+      expect(store.covered(first.last_payout_end, first.next_payout)).toBe(false);
+      store.addCoverage(first.last_payout_end, first.next_payout - 1, 'pumpfomo');
+      expect(store.covered(first.last_payout_end, first.next_payout)).toBe(false);
+      store.addCoverage(first.next_payout - 1, first.next_payout, 'pumpfomo');
+      expect(store.covered(first.last_payout_end, first.next_payout)).toBe(true);
+      expect(store.wallets(mint, first.last_payout_end, first.next_payout)).toEqual([]);
+      store.payoutLater(mint);
+      expect(store.get(mint).next_payout).toBe(first.next_payout);
+      store.db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('persists encrypted wallets, windows and signatures across restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deployer-payout-'));
+    try {
+      const mint = Keypair.generate().publicKey.toBase58();
+      const store = openStore(dir, '01'.repeat(32));
+      const initial = store.register(mint, 30, 60);
+      expect(initial.vault).toBe(store.register(mint, 30, 60).vault);
+      expect(initial.secret).toBeUndefined();
+      expect(store.signer(mint).publicKey.toBase58()).toBe(initial.vault);
+      store.activate(mint, 'setup-signature');
+      const row = store.get(mint);
+      const id = store.event(mint, 'personal', Keypair.generate().publicKey.toBase58(), 100n, 'signed');
+      store.db.prepare('UPDATE transfers SET signature=?,signed_tx=?,last_valid_height=? WHERE id=?').run('saved-signature', Buffer.from('bytes'), 99, id);
+      store.db.close();
+      const restarted = openStore(dir, '01'.repeat(32));
+      expect(restarted.get(mint).last_payout_end).toBe(row.last_payout_end);
+      expect(restarted.tx(id).signature).toBe('saved-signature');
+      restarted.db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
