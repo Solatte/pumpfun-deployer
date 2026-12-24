@@ -4,14 +4,23 @@ import { readBundleSubmission } from './idempotency.js';
 import { createSolanaClient } from './solana.js';
 import { createSellStore, sellDueAt } from './sells.js';
 import { createBuyStore } from './buys.js';
+import { createDeployQueueStore } from './deploy-queue.js';
 
 const [group, action, ...args] = process.argv.slice(2);
-const usage = 'Usage: npm run config -- wallet generate <count> | wallet list | wallet set-amount <position> <amount-sol> | wallet set-buy-delay <position> <seconds> | wallet set-sell <position> <total-sell-duration-seconds> <interval-count> | wallet set-sell-hold <position> <seconds> | wallet disable-sell <position> | wallet clear-sell <position> | buys list | buys inspect <job-id> | sells list | sells inspect <job-id> | mode <single|bundle> | tip <sol> | show | submission <idempotency-key>';
+const usage = 'Usage: npm run config -- deploy inspect <job-id> | wallet generate <count> | wallet list | wallet set-amount <position> <amount-sol> | wallet set-compute-limit <position> <units> | wallet set-compute-price <position> <micro-lamports-per-unit> | wallet set-buy-delay <position> <seconds> | wallet set-sell <position> <total-sell-duration-seconds> <interval-count> | wallet set-sell-hold <position> <seconds> | wallet disable-sell <position> | wallet clear-sell <position> | buys list | buys inspect <job-id> | sells list | sells inspect <job-id> | mode <single|bundle> | tip <sol> | show | submission <idempotency-key>';
 const integer = (value: string) => { const n = Number(value); if (!Number.isInteger(n)) throw new Error('Invalid wallet position'); return n; };
 const number = (value: string) => { const n = Number(value); if (!value || !Number.isFinite(n)) throw new Error('Invalid SOL amount'); return n; };
 
 async function main() {
   const config = loadConfig();
+  if (group === 'deploy' && action === 'inspect' && args.length === 1) {
+    const queue = createDeployQueueStore(config.DATA_DIR);
+    const id = integer(args[0]);
+    const job = queue.get(id);
+    if (!job) throw new Error('Deployment job not found');
+    console.log({ ...job, events: queue.events(id) });
+    return;
+  }
   if (group === 'submission' && action && args.length === 0) {
     const submission = readBundleSubmission(config.DATA_DIR, action);
     if (!submission) throw new Error('Submission not found');
@@ -65,6 +74,8 @@ async function main() {
   else if (group === 'wallet' && action === 'clear-sell' && args.length === 1) console.log({ queuedLiquidationMints: store.clearSell(integer(args[0])) });
   else if (group === 'mode' && action && args.length === 0) store.setMode(action);
   else if (group === 'tip' && action && args.length === 0) store.setTip(number(action));
+  else if (group === 'wallet' && action === 'set-compute-limit' && args.length === 2) store.setComputeLimit(integer(args[0]), Number(args[1]));
+  else if (group === 'wallet' && action === 'set-compute-price' && args.length === 2) store.setComputePrice(integer(args[0]), Number(args[1]));
   else if (group === 'show' && !action) console.log({ ...store.settings(), wallets: store.list() });
   else throw new Error(usage);
 }

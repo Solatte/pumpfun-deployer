@@ -8,12 +8,80 @@ import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { createDeployQueueStore, createDeployQueueWorker } from '../src/deploy-queue.js';
 import { createIdempotencyStore } from '../src/idempotency.js';
+import { BundleSimulationError } from '../src/solana.js';
 import { testConfig } from './test-helpers.js';
 
 const payload = (name: string) => ({ name, symbol: name.toUpperCase(), imageBase64: 'data:image/png;base64,aGVsbG8=', description: '' });
 const directory = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pump-deploy-queue-'));
 
 describe('deployment queue', () => {
+  it('fails a job immediately when bundle simulation errors', async () => {
+    const dir = directory();
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const idempotency = createIdempotencyStore(dir);
+      const store = createDeployQueueStore(dir);
+      store.enqueue('simulation-error', payload('Error'), config);
+      const deploy = vi.fn(async () => { throw new BundleSimulationError('Bundle simulation transaction 1 failed'); });
+      const worker = createDeployQueueWorker(config, store, { deploy }, idempotency, { checkBundle: vi.fn() });
+      await worker.tick();
+      expect(store.get(1)).toMatchObject({ state: 'failed', attempts: 1, error: 'Bundle simulation transaction 1 failed' });
+      expect(store.events(1).map(event => [event.state, event.step])).toEqual([
+        ['queued', 'request accepted'], ['running', 'worker claimed job'], ['failed', 'worker finished']
+      ]);
+      expect(idempotency.getSubmission('simulation-error')).toBeUndefined();
+      await worker.tick();
+      expect(deploy).toHaveBeenCalledOnce();
+      expect(store.enqueue('simulation-error', payload('Error'), config).state).toBe('failed');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('records progress while retaining the job state', async () => {
+    const dir = directory();
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const idempotency = createIdempotencyStore(dir);
+      const store = createDeployQueueStore(dir);
+      store.enqueue('progress', payload('Progress'), config);
+      const deploy = vi.fn(async (_key: string, _request: unknown, _hash: unknown, _claim: unknown, progress?: (step: string, data?: Record<string, unknown>) => void) => {
+        progress?.('simulating bundle', { transactionCount: 3 });
+        return { mint: 'mint', signature: 'sig', metadataUri: 'uri', tokenUrl: 'url', buyAmountSol: 0, idempotencyKey: 'progress' };
+      });
+      await createDeployQueueWorker(config, store, { deploy }, idempotency, { checkBundle: vi.fn() }).tick();
+      expect(store.events(1).map(event => [event.state, event.step, event.data])).toEqual([
+        ['queued', 'request accepted', { name: 'Progress', symbol: 'PROGRESS' }],
+        ['running', 'worker claimed job', {}],
+        ['running', 'simulating bundle', { transactionCount: 3 }],
+        ['confirmed', 'worker finished', { mint: 'mint', signature: 'sig' }]
+      ]);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('archives terminal jobs without retrying, reconciling, or releasing their keys', async () => {
+    const dir = directory();
+    try {
+      const config = testConfig({ DATA_DIR: dir });
+      const idempotency = createIdempotencyStore(dir);
+      const store = createDeployQueueStore(dir);
+      const failed = store.enqueue('failed-old', payload('Failed'), config);
+      const unresolved = store.enqueue('unresolved-old', payload('Unresolved'), config);
+      const claimFailed = store.claim(Date.now(), 0)!;
+      store.finish(claimFailed.id, claimFailed.token, 'failed', 0, undefined, 'rate limited');
+      const claimUnresolved = store.claim(Date.now(), 0)!;
+      idempotency.reserveSubmission({ key: 'unresolved-old', requestHash: 'hash', mint: 'mint', signatures: ['signature'], metadataUri: 'uri', buyAmountSol: 0 });
+      store.finish(claimUnresolved.id, claimUnresolved.token, 'inconclusive', 0, undefined, 'unresolved');
+      expect(() => store.archive([{ id: failed.jobId, key: 'wrong', state: 'failed' }, { id: unresolved.jobId, key: 'unresolved-old', state: 'inconclusive' }])).toThrow();
+      expect(store.get(failed.jobId)?.state).toBe('failed');
+      store.archive([{ id: failed.jobId, key: 'failed-old', state: 'failed' }, { id: unresolved.jobId, key: 'unresolved-old', state: 'inconclusive' }]);
+      expect(store.get(failed.jobId)?.state).toBe('archived');
+      expect(store.get(unresolved.jobId)?.state).toBe('archived');
+      expect(store.inconclusive()).toEqual([]);
+      expect(store.claim(Date.now(), 0)).toBeUndefined();
+      expect(idempotency.getSubmission('unresolved-old')?.signatures).toEqual(['signature']);
+      expect(store.enqueue('failed-old', payload('Failed'), config).state).toBe('archived');
+      const checkBundle = vi.fn();
+      await createDeployQueueWorker(config, store, { deploy: vi.fn() }, idempotency, { checkBundle }).tick();
+      expect(checkBundle).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('defaults to 120 seconds and accepts authenticated requests without launching', async () => {
     const dir = directory();
     try {
@@ -124,11 +192,14 @@ describe('deployment queue', () => {
         }
         return { mint: 'other-mint', signature: 'other-sig', metadataUri: 'uri', tokenUrl: 'url', buyAmountSol: 0, idempotencyKey: key };
       });
-      const worker = createDeployQueueWorker(config, store, { deploy }, idempotency, { checkBundle: vi.fn(async () => 'pending' as const) });
+      const checkBundle = vi.fn(async () => 'confirmed' as const);
+      const worker = createDeployQueueWorker(config, store, { deploy }, idempotency, { checkBundle });
       await worker.tick();
       expect(store.get(1)).toMatchObject({ state: 'inconclusive', attempts: 1 });
       expect(idempotency.getSubmission('uncertain')?.signatures).toEqual(['signed-create']);
       await worker.tick();
+      expect(checkBundle).not.toHaveBeenCalled();
+      expect(store.get(1)?.state).toBe('inconclusive');
       expect(deploy).toHaveBeenCalledTimes(1);
       expect(store.claim(Date.now() + 2001, 2000)?.id).toBe(2);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }

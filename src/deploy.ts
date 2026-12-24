@@ -50,7 +50,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
     logRequest(audit: RequestAudit): void {
       deps.idempotency.logRequest(audit);
     },
-    async deploy(key: string, request: DeployRequest, queuedRequestHash?: string, assertClaim?: () => void): Promise<DeployResult> {
+    async deploy(key: string, request: DeployRequest, queuedRequestHash?: string, assertClaim?: () => void, progress?: (step: string, data?: Record<string, unknown>) => void): Promise<DeployResult> {
       const hash = queuedRequestHash ?? requestHash(request);
       const previous = deps.idempotency.get(key);
       if (previous) {
@@ -74,6 +74,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
         throw new SubmissionInconclusiveError(submission);
       }
       const operation = (async () => {
+        progress?.('reading wallet settings');
         const settings = deps.wallets.snapshot();
         const [creator, ...additional] = settings.wallets;
         if (!creator) throw new DeploymentConfigurationError('No creator wallet configured; add wallet 1 using the CLI');
@@ -85,25 +86,32 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
         const immediateBuyers = settings.mode === 'bundle'
           ? [...(creatorBuysAtCreation ? [creator] : []), ...bundledBuyers]
           : creatorBuysAtCreation ? [creator] : [];
+        if (settings.mode === 'single' && creatorBuysAtCreation && !creator.computePrice) throw new DeploymentConfigurationError('Single immediate buys require a nonzero compute price for Helius Sender');
         const bundledKeys = new Set(immediateBuyers.map(wallet => wallet.publicKey));
         const queuedBuyers = activeBuyers.filter(wallet => !bundledKeys.has(wallet.publicKey));
         const image = decodeImage(request.imageBase64, request.imageMimeType, config);
+        progress?.('uploading image');
         const imageUri = await deps.pinata.uploadFile(fileFromBuffer(image.buffer, image.filename, image.mimeType));
         const metadata = buildMetadata(request, imageUri);
+        progress?.('uploading metadata');
         const metadataUri = await deps.pinata.uploadFile(metadataFile(metadata));
+        progress?.('metadata ready', { metadataUri });
         let result: DeployResult;
         if (settings.mode === 'bundle' && immediateBuyers.length > 0) {
           const bundleWallets = [{ ...creator, amountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, ...bundledBuyers];
-          const created = await bundleBuilder.build({ name: request.name, symbol: request.symbol, uri: metadataUri, creator, buyers: immediateBuyers, jitoTipSol: settings.jitoTipSol });
+          progress?.('building bundle', { immediateBuyerCount: immediateBuyers.length });
+          const created = await bundleBuilder.build({ name: request.name, symbol: request.symbol, uri: metadataUri, creator, buyers: immediateBuyers, jitoTipSol: settings.jitoTipSol, progress });
+          progress?.('bundle built', { mint: created.mint, transactionCount: created.transactions.length });
           try {
             await deps.solana.submitBundle(created, bundleWallets, {
+              progress,
               beforeSend(mint, signatures) {
                 assertClaim?.();
                 const creatorSignature = signatures[0];
                 const additionalBuyers = immediateBuyers.filter(wallet => wallet.publicKey !== creator.publicKey);
-                deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures, metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, immediateBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, buySignature: wallet.publicKey === creator.publicKey ? creatorSignature : signatures[additionalBuyers.findIndex(item => item.publicKey === wallet.publicKey) + 1], sellPercent: wallet.sellPercent })), queuedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds ?? 0, sellPercent: wallet.sellPercent })));
+                deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures, metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, immediateBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, buySignature: wallet.publicKey === creator.publicKey ? creatorSignature : signatures[additionalBuyers.findIndex(item => item.publicKey === wallet.publicKey) + 1], sellPercent: wallet.sellPercent })), queuedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds ?? 0, sellPercent: wallet.sellPercent, ...(wallet.computeLimit !== undefined ? { computeLimit: wallet.computeLimit } : {}), ...(wallet.computePrice !== undefined ? { computePrice: wallet.computePrice } : {}) })));
               },
-              onBundleId(bundleId) { deps.idempotency.setBundleId(key, bundleId); }
+              onBundleId(bundleId) { deps.idempotency.setBundleId(key, bundleId); progress?.('Jito accepted bundle', { bundleId }); }
             });
           } catch (error) {
             const pending = deps.idempotency.getSubmission(key);
@@ -117,7 +125,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
           try {
             signature = await deps.solana.signAndSend(created.transaction, created.mintSecretKey, creator, (mint, signed) => {
               assertClaim?.();
-              deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures: [signed], metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, settings.mode === 'single' && creatorBuysAtCreation ? [{ walletPublicKey: creator.publicKey, buySignature: signed, sellPercent: creator.sellPercent }] : [], queuedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds ?? 0, sellPercent: wallet.sellPercent })));
+              deps.idempotency.reserveSubmission({ key, requestHash: hash, mint, signatures: [signed], metadataUri, buyAmountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, settings.mode === 'single' && creatorBuysAtCreation ? [{ walletPublicKey: creator.publicKey, buySignature: signed, sellPercent: creator.sellPercent }] : [], queuedBuyers.map(wallet => ({ walletPublicKey: wallet.publicKey, amountSol: wallet.amountSol, delaySeconds: wallet.buyDelaySeconds ?? 0, sellPercent: wallet.sellPercent, ...(wallet.computeLimit !== undefined ? { computeLimit: wallet.computeLimit } : {}), ...(wallet.computePrice !== undefined ? { computePrice: wallet.computePrice } : {}) })));
             }, creatorBuysAtCreation ? settings.jitoTipSol : undefined);
           } catch (error) {
             const pending = deps.idempotency.getSubmission(key);

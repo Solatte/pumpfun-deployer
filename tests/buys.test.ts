@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction, type Connection } from '@solana/web3.js';
 import bs58 from 'bs58';
 import Database from 'better-sqlite3';
-import { createBuyStore, createBuyWorker as createRealBuyWorker } from '../src/buys.js';
+import { createBuyStore, createBuyWorker as createRealBuyWorker, type BuyIntent } from '../src/buys.js';
 import type { SenderClient } from '../src/helius-sender.js';
 import { createIdempotencyStore } from '../src/idempotency.js';
 import { createSellStore } from '../src/sells.js';
@@ -30,9 +30,11 @@ describe('durable delayed buys', () => {
       const keys = Array.from({ length: 3 }, () => Keypair.generate());
       for (const key of keys) wallets.add(bs58.encode(key.secretKey), 0.1);
       const mint = Keypair.generate().publicKey.toBase58();
-      const intents = keys.slice(1).map(key => ({ walletPublicKey: key.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 0, sellPercent: 100 }));
+      const intents: BuyIntent[] = keys.slice(1).map(key => ({ walletPublicKey: key.publicKey.toBase58(), amountSol: 0.1, delaySeconds: 0, sellPercent: 100 }));
+      intents[0] = { ...intents[0], computeLimit: 550_000, computePrice: 7_000 };
       createIdempotencyStore(dir).reserveSubmission({ key: 'overflow', requestHash: 'hash', mint, signatures: ['create-sig', 'bundle-buy'], metadataUri: 'uri', buyAmountSol: 0.1 }, [], intents);
       const store = createBuyStore(dir);
+      expect(store.list().find(job => job.walletPublicKey === keys[1].publicKey.toBase58())).toMatchObject({ computeLimit: 550_000, computePrice: 7_000 });
       let createConfirmed = false;
       const getTransaction = vi.fn(async (signature: string) => signature === 'create-sig' && createConfirmed ? { meta: { err: null }, blockTime: 1 } : null);
       const createTrade = vi.fn(async (payload: Record<string, unknown>) => {

@@ -146,7 +146,7 @@ describe('deployment orchestration', () => {
     [0.25, true]
   ])('builds single creation locally with the configured creator amount', async (buyAmountSol) => {
     const buildSingle = vi.fn(async (input: Record<string, unknown>) => {
-      expect(input).toHaveProperty('creator', wallet(buyAmountSol));
+      expect(input).toHaveProperty('creator', { ...wallet(buyAmountSol), computeLimit: 700_000, computePrice: 1_000 });
       expect(input).toHaveProperty('uri', 'https://gateway/metadata');
       expect(input).toHaveProperty('buyAmountSol', buyAmountSol);
       return { transaction: 'tx', mint: 'Mint', mintSecretKey: 'mint-secret' };
@@ -156,7 +156,7 @@ describe('deployment orchestration', () => {
       singleBuilder: { buildSingle },
       solana: { signAndSend: vi.fn(async () => 'signature'), submitBundle: vi.fn() },
       idempotency: store(),
-      wallets: { snapshot: () => ({ mode: 'single', jitoTipSol: 0.03, wallets: [wallet(buyAmountSol)] }) }
+      wallets: { snapshot: () => ({ mode: 'single', jitoTipSol: 0.03, wallets: [{ ...wallet(buyAmountSol), computeLimit: 700_000, computePrice: 1_000 }] }) }
     });
     const result = await deployer.deploy(`key-${buyAmountSol}`, request);
     expect(result).toMatchObject({ mint: 'Mint', signature: 'signature', metadataUri: 'https://gateway/metadata' });

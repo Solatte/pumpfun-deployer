@@ -19,7 +19,7 @@ export type LocalBundle = { mint: string; mintSecretKey: string; blockhash?: str
 export type LocalCreate = { mint: string; mintSecretKey: string; transaction: string };
 export type BundleBuilder = {
   startMintPool(): void;
-  build(input: { name: string; symbol: string; uri: string; creator: LaunchWallet; buyers: LaunchWallet[]; jitoTipSol: number }): Promise<LocalBundle>;
+  build(input: { name: string; symbol: string; uri: string; creator: LaunchWallet; buyers: LaunchWallet[]; jitoTipSol: number; progress?: (step: string, data?: Record<string, unknown>) => void }): Promise<LocalBundle>;
   buildSingle(input: { name: string; symbol: string; uri: string; creator: LaunchWallet; buyAmountSol: number }): Promise<LocalCreate>;
 };
 type BundleSdk = {
@@ -60,7 +60,7 @@ export function createPumpMintPool(intervalMs = 180_000, generate = generatePump
   };
 }
 
-async function compile(payer: PublicKey, blockhash: string, lastValidBlockHeight: number, instructions: TransactionInstruction[], expectedSigners: Keypair[], priorityFeeSol: number, units: number, tip?: { account: PublicKey; lamports: bigint }): Promise<{ transaction: string; signature: string }> {
+async function compile(payer: PublicKey, blockhash: string, lastValidBlockHeight: number, instructions: TransactionInstruction[], expectedSigners: Keypair[], computeLimit: number, computePrice: number, tip?: { account: PublicKey; lamports: bigint }): Promise<{ transaction: string; signature: string }> {
   const allowed = new Set([PUMP_PROGRAM_ID.toBase58(), ASSOCIATED_TOKEN_PROGRAM_ID.toBase58(), SystemProgram.programId.toBase58()]);
   if (instructions.some(ix => !allowed.has(ix.programId.toBase58()))) throw new Error('Unexpected program in Pump SDK bundle instructions');
   if (instructions.some(ix => ix.programId.equals(SystemProgram.programId))) throw new Error('Unexpected System Program instruction in Pump SDK instructions');
@@ -74,7 +74,7 @@ async function compile(payer: PublicKey, blockhash: string, lastValidBlockHeight
   message = setTransactionMessageFeePayer(address(payer.toBase58()), message);
   message = setTransactionMessageLifetimeUsingBlockhash({ blockhash: address(blockhash) as any, lastValidBlockHeight: BigInt(lastValidBlockHeight ?? 0) }, message);
   message = appendTransactionMessageInstructions(converted, message);
-  message = setTransactionMessageConfig({ computeUnitLimit: units, loadedAccountsDataSizeLimit: 64 * 1024 * 1024, priorityFeeLamports: solToLamports(priorityFeeSol) }, message);
+  message = setTransactionMessageConfig({ loadedAccountsDataSizeLimit: 64 * 1024 * 1024, computeUnitLimit: computeLimit, ...(computePrice > 0 ? { priorityFeeLamports: (BigInt(computePrice) * BigInt(computeLimit) + 999_999n) / 1_000_000n } : {}) }, message);
   const tx = compileTransaction(message as any);
   const required = Object.keys(tx.signatures).sort();
   const expected = expectedSigners.map(signer => signer.publicKey.toBase58()).sort();
@@ -86,10 +86,8 @@ async function compile(payer: PublicKey, blockhash: string, lastValidBlockHeight
   return { transaction: encoded, signature: getSignatureFromTransaction(signed) };
 }
 
-async function compileV0(payer: PublicKey, blockhash: string, instructions: TransactionInstruction[], signers: Keypair[], connection: Connection, config: Config): Promise<string> {
-  const units = 700_000;
-  const microLamports = Math.ceil(Number(solToLamports(config.PRIORITY_FEE)) * 1_000_000 / units);
-  const all = [ComputeBudgetProgram.setComputeUnitLimit({ units }), ComputeBudgetProgram.setComputeUnitPrice({ microLamports }), ...instructions];
+async function compileV0(payer: PublicKey, blockhash: string, instructions: TransactionInstruction[], signers: Keypair[], connection: Connection, config: Config, computeLimit: number, computePrice: number): Promise<string> {
+  const all = [...(computeLimit > 0 ? [ComputeBudgetProgram.setComputeUnitLimit({ units: computeLimit })] : []), ...(computePrice > 0 ? [ComputeBudgetProgram.setComputeUnitPrice({ microLamports: computePrice })] : []), ...instructions];
   const lookupTables: AddressLookupTableAccount[] = [];
   if (config.PUMP_BUNDLE_ALT) {
     const result = await connection.getAddressLookupTable(new PublicKey(config.PUMP_BUNDLE_ALT));
@@ -104,15 +102,16 @@ async function compileV0(payer: PublicKey, blockhash: string, instructions: Tran
   return bs58.encode(bytes);
 }
 
-export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION), adapter?: BundleSdk, mintPool = createPumpMintPool()): BundleBuilder {
+export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch = fetch, connection: Connection = new Connection(config.RPC_URL, config.CONFIRMATION), adapter?: BundleSdk, mintPool = createPumpMintPool(), generateMint: () => Keypair = () => Keypair.generate()): BundleBuilder {
   const sdk = adapter?.online ?? new OnlinePumpSdk(connection);
   const offline = adapter?.offline ?? PUMP_SDK;
   const quote = adapter?.quote ?? getBuyV3TokenAmountFromQuoteAmount;
   const makeCurve = adapter?.curve ?? newBondingCurve;
+  const takeMint = () => config.REQUIRE_PUMP_SUFFIX ? mintPool.take() : Promise.resolve(generateMint());
   return {
-    startMintPool() { mintPool.start(); },
+    startMintPool() { if (config.REQUIRE_PUMP_SUFFIX) mintPool.start(); },
     async buildSingle({ name, symbol, uri, creator, buyAmountSol }) {
-      const mint = await mintPool.take();
+      const mint = await takeMint();
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const instructions: TransactionInstruction[] = [create];
@@ -125,20 +124,24 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
         instructions.push(...await offline.buyExactQuoteInV3Instructions({ bondingCurve: curve, associatedUserAccountInfo: null, mint: mint.publicKey, user: creatorKey, amount: quotedTokens, quoteAmount, slippage: config.SLIPPAGE, tokenProgram: TOKEN_2022_PROGRAM_ID }));
       }
       const latest = await connection.getLatestBlockhash(config.CONFIRMATION);
-      const transaction = await compileV0(creatorKey, latest.blockhash, instructions, [creator.keypair, mint], connection, config);
+      const transaction = await compileV0(creatorKey, latest.blockhash, instructions, [creator.keypair, mint], connection, config, buyAmountSol > 0 ? creator.computeLimit ?? 0 : 0, buyAmountSol > 0 ? creator.computePrice ?? 0 : 0);
       return { mint: mint.publicKey.toBase58(), mintSecretKey: bs58.encode(mint.secretKey), transaction };
     },
-    async build({ name, symbol, uri, creator, buyers, jitoTipSol }) {
+    async build({ name, symbol, uri, creator, buyers, jitoTipSol, progress }) {
       if (buyers.length < 1 || buyers.length > 4 || buyers.filter(wallet => wallet.publicKey !== creator.publicKey).length > 3) throw new Error('Invalid creation bundle buyer count');
       if (new Set(buyers.map(wallet => wallet.publicKey)).size !== buyers.length) throw new Error('Duplicate bundle buyer');
       if (buyers.some(wallet => wallet.amountSol <= 0)) throw new Error('Bundle buyers must have positive amounts');
       const tipLamports = solToLamports(jitoTipSol);
+      progress?.('fetching Jito tip accounts');
       const tipResponse = await fetchImpl(`${config.JITO_URL.replace(/\/$/, '')}/api/v1/getTipAccounts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getTipAccounts', params: [] }) });
       const tipData = await tipResponse.json() as { result?: string[]; error?: unknown };
       if (!tipResponse.ok || tipData.error || !tipData.result?.length) throw new Error('Unable to fetch Jito tip account');
       const tipAccount = new PublicKey(tipData.result[Math.floor(Math.random() * tipData.result.length)]);
+      progress?.('fetching Pump global and fee accounts');
       const [global, feeConfig] = await Promise.all([sdk.fetchGlobal(), sdk.fetchFeeConfig()]);
-      const mint = await mintPool.take();
+      progress?.('waiting for pump mint address');
+      const mint = await takeMint();
+      progress?.('mint address ready', { mint: mint.publicKey.toBase58() });
       const creatorKey = creator.keypair.publicKey;
       const create = await offline.createV2Instruction({ mint: mint.publicKey, name, symbol, uri, creator: creatorKey, user: creatorKey, mayhemMode: false, holderReward: config.HOLDER_REWARDS });
       const creatorBuy = buyers.find(wallet => wallet.publicKey === creator.publicKey);
@@ -146,6 +149,7 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
       const additionalInstructions: { wallet: LaunchWallet; instructions: TransactionInstruction[] }[] = [];
       let curve = { ...makeCurve(global, undefined, undefined, undefined, config.HOLDER_REWARDS), creator: creatorKey, isMayhemMode: false, isHolderReward: config.HOLDER_REWARDS };
       for (const wallet of buyers) {
+        progress?.('building buy instructions', { wallet: wallet.publicKey });
         const quoteAmount = new BN(solToLamports(wallet.amountSol).toString());
         const quotedTokens = quote({ global, feeConfig, mintSupply: curve.tokenTotalSupply, bondingCurve: curve, amount: quoteAmount, curveBaseTokenBalance: curve.realTokenReserves });
         if (quotedTokens.lten(0)) throw new Error('Bundle buy amount is too small');
@@ -156,9 +160,10 @@ export function createPumpBundleBuilder(config: Config, fetchImpl: typeof fetch 
         curve = { ...curve, virtualTokenReserves: curve.virtualTokenReserves.sub(quotedTokens), realTokenReserves: curve.realTokenReserves.sub(quotedTokens), virtualQuoteReserves: curve.virtualQuoteReserves.add(netQuote), realQuoteReserves: curve.realQuoteReserves.add(netQuote) };
       }
       const refreshBlockhash = async (): Promise<LocalBundle> => {
+        progress?.('fetching blockhash for bundle build');
         const latest = await connection.getLatestBlockhash(config.CONFIRMATION);
-        const createTx = await compile(creatorKey, latest.blockhash, latest.lastValidBlockHeight, [create, ...creatorBuyInstructions], [creator.keypair, mint], config.PRIORITY_FEE, creatorBuy ? 700_000 : 400_000, { account: tipAccount, lamports: tipLamports });
-        const additional = await Promise.all(additionalInstructions.map(async ({ wallet, instructions }) => ({ ...await compile(wallet.keypair.publicKey, latest.blockhash, latest.lastValidBlockHeight, instructions, [wallet.keypair], config.PRIORITY_FEE, 400_000), signers: [wallet.publicKey] })));
+        const createTx = await compile(creatorKey, latest.blockhash, latest.lastValidBlockHeight, [create, ...creatorBuyInstructions], [creator.keypair, mint], creatorBuy ? creator.computeLimit || 700_000 : 400_000, creatorBuy ? creator.computePrice ?? 0 : 0, { account: tipAccount, lamports: tipLamports });
+        const additional = await Promise.all(additionalInstructions.map(async ({ wallet, instructions }) => ({ ...await compile(wallet.keypair.publicKey, latest.blockhash, latest.lastValidBlockHeight, instructions, [wallet.keypair], wallet.computeLimit || 400_000, wallet.computePrice ?? 0), signers: [wallet.publicKey] })));
         return { mint: mint.publicKey.toBase58(), mintSecretKey: bs58.encode(mint.secretKey), blockhash: latest.blockhash, refreshBlockhash, transactions: [{ ...createTx, signers: [creator.publicKey, mint.publicKey.toBase58()] }, ...additional] };
       };
       return refreshBlockhash();

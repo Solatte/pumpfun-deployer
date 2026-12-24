@@ -8,9 +8,9 @@ import type { TradeBuilder } from './pump-trades.js';
 import type { SellStore } from './sells.js';
 import { createHeliusSender, type SenderClient } from './helius-sender.js';
 
-export type BuyIntent = { walletPublicKey: string; amountSol: number; delaySeconds: number; sellPercent: number };
-export type BuyJob = { id: number; idempotencyKey: string; mint: string; createSignature: string; walletPublicKey: string; amountSol: number; delaySeconds: number; sellPercent: number; createConfirmedAt: number | null; state: string; buySignature: string | null; signedTransaction: Buffer | null; nextAttemptAt: number; error: string | null };
-export const BUY_JOBS_SCHEMA = "CREATE TABLE IF NOT EXISTS buy_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL, mint TEXT NOT NULL, create_signature TEXT NOT NULL, wallet_public_key TEXT NOT NULL, amount_sol REAL NOT NULL, delay_seconds INTEGER NOT NULL, sell_percent REAL NOT NULL, create_confirmed_at INTEGER, state TEXT NOT NULL DEFAULT 'awaiting_create', buy_signature TEXT, signed_transaction BLOB, next_attempt_at INTEGER NOT NULL DEFAULT 0, claimed_at INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(idempotency_key, wallet_public_key))";
+export type BuyIntent = { walletPublicKey: string; amountSol: number; delaySeconds: number; sellPercent: number; computeLimit?: number; computePrice?: number };
+export type BuyJob = { id: number; idempotencyKey: string; mint: string; createSignature: string; walletPublicKey: string; amountSol: number; delaySeconds: number; sellPercent: number; computeLimit: number; computePrice: number; createConfirmedAt: number | null; state: string; buySignature: string | null; signedTransaction: Buffer | null; nextAttemptAt: number; error: string | null };
+export const BUY_JOBS_SCHEMA = "CREATE TABLE IF NOT EXISTS buy_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL, mint TEXT NOT NULL, create_signature TEXT NOT NULL, wallet_public_key TEXT NOT NULL, amount_sol REAL NOT NULL, delay_seconds INTEGER NOT NULL, sell_percent REAL NOT NULL, compute_limit INTEGER NOT NULL DEFAULT 0, compute_price INTEGER NOT NULL DEFAULT 0, create_confirmed_at INTEGER, state TEXT NOT NULL DEFAULT 'awaiting_create', buy_signature TEXT, signed_transaction BLOB, next_attempt_at INTEGER NOT NULL DEFAULT 0, claimed_at INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(idempotency_key, wallet_public_key))";
 
 export function createBuyStore(dataDir: string) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -18,7 +18,10 @@ export function createBuyStore(dataDir: string) {
   fs.chmodSync(path.join(dataDir, 'deployer.sqlite'), 0o600);
   db.pragma('journal_mode = WAL');
   db.exec(BUY_JOBS_SCHEMA);
-  const fields = 'id, idempotency_key AS idempotencyKey, mint, create_signature AS createSignature, wallet_public_key AS walletPublicKey, amount_sol AS amountSol, delay_seconds AS delaySeconds, sell_percent AS sellPercent, create_confirmed_at AS createConfirmedAt, state, buy_signature AS buySignature, signed_transaction AS signedTransaction, next_attempt_at AS nextAttemptAt, error';
+  const columns = db.pragma('table_info(buy_jobs)') as { name: string }[];
+  if (!columns.some(column => column.name === 'compute_limit')) db.exec('ALTER TABLE buy_jobs ADD COLUMN compute_limit INTEGER NOT NULL DEFAULT 0');
+  if (!columns.some(column => column.name === 'compute_price')) db.exec('ALTER TABLE buy_jobs ADD COLUMN compute_price INTEGER NOT NULL DEFAULT 0');
+  const fields = 'id, idempotency_key AS idempotencyKey, mint, create_signature AS createSignature, wallet_public_key AS walletPublicKey, amount_sol AS amountSol, delay_seconds AS delaySeconds, sell_percent AS sellPercent, compute_limit AS computeLimit, compute_price AS computePrice, create_confirmed_at AS createConfirmedAt, state, buy_signature AS buySignature, signed_transaction AS signedTransaction, next_attempt_at AS nextAttemptAt, error';
   return {
     get(id: number) { return db.prepare(`SELECT ${fields} FROM buy_jobs WHERE id = ?`).get(id) as BuyJob | undefined; },
     list() { return db.prepare(`SELECT ${fields} FROM buy_jobs ORDER BY id DESC`).all() as BuyJob[]; },
@@ -80,7 +83,7 @@ export function createBuyWorker(config: Config, store: BuyStore, wallets: Pick<W
           }
           if (current.state !== 'scheduled' || current.createConfirmedAt === null || Date.now() < (current.createConfirmedAt + current.delaySeconds) * 1000 || Date.now() < current.nextAttemptAt || !store.claim(current.id)) continue;
           try {
-            const bytes = await trades.buildBuy({ publicKey: wallet.publicKey, mint: current.mint, amountSol: current.amountSol });
+            const bytes = await trades.buildBuy({ publicKey: wallet.publicKey, mint: current.mint, amountSol: current.amountSol, computeLimit: current.computeLimit, computePrice: current.computePrice });
             const tx = VersionedTransaction.deserialize(bytes);
             const required = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures).map(key => key.toBase58());
             if (required.length !== 1 || required[0] !== wallet.publicKey || !tx.message.staticAccountKeys.some(key => key.toBase58() === current.mint)) throw new Error('Buy transaction does not match wallet and mint');

@@ -70,7 +70,13 @@ describe('wallet configuration', () => {
       expect(store.list().map(item => item.position)).toEqual([1, 2, 3, 4, 5, 6, 7]);
       store.setMode('bundle');
       store.setTip(0.04);
+      store.setComputeLimit(2, 600_000);
+      store.setComputePrice(2, 5_000);
       expect(createWalletStore(testConfig({ DATA_DIR: dir })).settings()).toEqual({ mode: 'bundle', jitoTipSol: 0.04 });
+      expect(store.snapshot().wallets[1]).toMatchObject({ computeLimit: 600_000, computePrice: 5_000 });
+      expect(store.snapshot().wallets[0]).toMatchObject({ computeLimit: 0, computePrice: 0 });
+      expect(() => store.setComputeLimit(2, 1_400_001)).toThrow();
+      expect(() => store.setComputePrice(2, -1)).toThrow();
       const dbBytes = fs.readFileSync(path.join(dir, 'deployer.sqlite'));
       expect(dbBytes.includes(Buffer.from(testConfig().WALLET_SEED_PHRASE))).toBe(false);
       expect(store.snapshot().wallets.map(wallet => wallet.publicKey)).toEqual([...keys, ...more]);

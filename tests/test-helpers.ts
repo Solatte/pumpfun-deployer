@@ -15,6 +15,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     PRIORITY_FEE: 0.0005,
     MAX_IMAGE_BYTES: 5 * 1024 * 1024,
     CONFIRMATION: 'confirmed',
+    REQUIRE_PUMP_SUFFIX: true,
     DEPLOY_INTERVAL_SECONDS: 120,
     DATA_DIR: './data',
     ...overrides

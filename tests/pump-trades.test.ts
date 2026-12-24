@@ -44,7 +44,7 @@ function fixture(graduated = false, extra?: TransactionInstruction) {
 describe('local Pump SDK individual trades', () => {
   it('builds SOL-denominated curve buys and exact raw-token sells with a local priority fee', async () => {
     const f = fixture();
-    const buy = VersionedTransaction.deserialize(await f.builder.buildBuy({ publicKey: f.user.toBase58(), mint: f.mint.toBase58(), amountSol: 0.1 }));
+    const buy = VersionedTransaction.deserialize(await f.builder.buildBuy({ publicKey: f.user.toBase58(), mint: f.mint.toBase58(), amountSol: 0.1, computeLimit: 500_000, computePrice: 2_000 }));
     expect(f.quoteBuy.mock.calls[0][0].amount.toString()).toBe('100000000');
     expect(f.offline.buyExactQuoteInV3Instructions.mock.calls[0][0]).toMatchObject({ user: f.user, mint: f.mint, quoteAmount: expect.any(BN), tokenProgram: TOKEN_2022_PROGRAM_ID });
     const raw = 5_173_204_329_288n;
@@ -59,6 +59,12 @@ describe('local Pump SDK individual trades', () => {
       expect(tx.message.staticAccountKeys[0].equals(f.user)).toBe(true);
       expect(tx.serialize().length).toBeLessThanOrEqual(1232);
     }
+    const buyCompute = TransactionMessage.decompile(buy.message).instructions.slice(0, 2);
+    const sellCompute = TransactionMessage.decompile(sell.message).instructions.slice(0, 2);
+    expect(buyCompute[0].data.readUInt32LE(1)).toBe(500_000);
+    expect(Number(buyCompute[1].data.readBigUInt64LE(1))).toBe(2_000);
+    expect(sellCompute[0].data.readUInt32LE(1)).toBe(400_000);
+    expect(Number(sellCompute[1].data.readBigUInt64LE(1))).not.toBe(2_000);
   });
 
   it('uses the canonical PumpSwap pool after graduation and preserves the SOL buy budget', async () => {
