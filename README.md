@@ -10,6 +10,8 @@ cp .env.example .env
 npm run dev
 ```
 
+The API binds to `127.0.0.1` by default. Set `BIND_ADDRESS` only when the server must listen on another interface; for public HTTPS access, proxy to its local port through Nginx.
+
 Set `WALLET_ENCRYPTION_KEY` to 64 random hexadecimal characters (`openssl rand -hex 32`) and keep a secure backup. A lost key makes encrypted wallets unrecoverable. The fresh `data/deployer.sqlite` is used for configuration and logs; the previous `data/idempotency.sqlite` is left untouched.
 
 `PUMP_BUNDLE_ALT` is optional and applies to locally built version-0 transactions in single-launch mode. Version-1 Jito bundle transactions do not use address lookup tables; their account addresses are encoded directly in the transaction.

@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
+  BIND_ADDRESS: z.string().ip().default('127.0.0.1'),
   AUTHORIZATION_KEY: z.string().min(16),
   WALLET_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/, 'must be 32 bytes as 64 hex characters'),
   WALLET_SEED_PHRASE: z.string().min(1),

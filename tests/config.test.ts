@@ -20,3 +20,10 @@ describe('environment booleans', () => {
     expect(() => loadConfig({ ...required, HOLDER_REWARDS: '1' })).toThrow('HOLDER_REWARDS');
   });
 });
+
+describe('server bind address', () => {
+  it('defaults to loopback and accepts an explicit address', () => {
+    expect(loadConfig(required).BIND_ADDRESS).toBe('127.0.0.1');
+    expect(loadConfig({ ...required, BIND_ADDRESS: '0.0.0.0' }).BIND_ADDRESS).toBe('0.0.0.0');
+  });
+});
