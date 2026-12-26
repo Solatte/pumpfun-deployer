@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Keypair, PublicKey, SystemProgram } from '@solana/web3.js';
+import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { gameBps, equalShares, selectMarketCap, splitLamports } from '../src/payout-logic.js';
 import { openStore } from '../src/payout-store.js';
 import { createService, initialFeeShareholders } from '../src/payout-service.js';
@@ -40,13 +40,26 @@ describe('integrated payout ledger', () => {
       const update=vi.spyOn(PUMP_SDK,'updateFeeSharesV2').mockResolvedValue(dummy);
       const sweep=vi.spyOn(PUMP_SDK,'sweepCreatorFeeInstruction').mockResolvedValue(dummy);
       try {
+        let checks=0, sends=0;
         const connection:any={
           getAccountInfo:vi.fn(async()=>({data:Buffer.alloc(0)})),
           getLatestBlockhash:vi.fn(async()=>({blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:1_000_000})),
-          getSignatureStatuses:vi.fn(async()=>{updated=true;return {value:[{err:null,confirmationStatus:'confirmed'}]};})
+          getBlockHeight:vi.fn(async()=>1),
+          getSignatureStatuses:vi.fn(async()=>{checks++;if(checks<3)return {value:[null]};updated=true;return {value:[{err:null,confirmationStatus:'confirmed'}]};}),
+          sendRawTransaction:vi.fn(async()=>{sends++;if(sends===1)throw new Error('RPC 429');return 'accepted';})
         };
         const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58(),PAYOUT_RPC_RPS:1000},store,
           {snapshot:()=>({wallets:[{keypair:payer}]})},{connection});
+        await expect(service.setup(mint.toBase58())).rejects.toThrow('RPC 429');
+        const signed=store.tx(1);
+        expect(signed.status).toBe('signed');
+        const instructions=TransactionMessage.decompile(VersionedTransaction.deserialize(signed.signed_tx).message).instructions;
+        expect(instructions.slice(0,2).map(ix=>ix.programId.toBase58())).toEqual([ComputeBudgetProgram.programId.toBase58(),ComputeBudgetProgram.programId.toBase58()]);
+        expect(instructions[0].data.readUInt32LE(1)).toBe(300_000);
+        expect(instructions[1].data.readBigUInt64LE(1)).toBe(1_666_667n);
+        await expect(service.setup(mint.toBase58())).rejects.toThrow('Transaction awaiting confirmation');
+        expect(store.tx(1).status).toBe('submitted');
+        expect(store.tx(1).signature).toBe(signed.signature);
         await service.setup(mint.toBase58());
         expect(update).toHaveBeenCalledWith(expect.objectContaining({
           authority:payer.publicKey,mint,currentShareholders:[payer.publicKey],
@@ -54,6 +67,7 @@ describe('integrated payout ledger', () => {
         }));
         expect(store.get(mint.toBase58()).status).toBe('active');
         expect(store.tx(1).status).toBe('confirmed');
+        expect(connection.sendRawTransaction).toHaveBeenCalledTimes(2);
         expect(sweep).toHaveBeenCalled();
       } finally { decodeCurve.mockRestore(); decodeSharing.mockRestore(); update.mockRestore(); sweep.mockRestore(); store.db.close(); }
     } finally { rmSync(dir,{recursive:true,force:true}); }

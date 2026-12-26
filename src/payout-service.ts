@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { createRequire } from 'node:module';
 import bs58 from 'bs58';
-import { Connection, Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { gameBps, splitLamports, equalShares, selectMarketCap } from './payout-logic.js';
 import { createPayoutLimits, ProviderError } from './payout-limits.js';
 
@@ -126,7 +126,12 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
     }
     if(row.status==='planned') {
       const block=await connection.getLatestBlockhash('confirmed');
-      const tx=new VersionedTransaction(new TransactionMessage({payerKey:payer.publicKey,recentBlockhash:block.blockhash,instructions}).compileToV0Message());
+      const setupLimit=300_000;
+      const setupLamports=Math.round((config.PRIORITY_FEE??0.0005)*1_000_000_000);
+      if(row.kind==='setup_shares' && (!Number.isSafeInteger(setupLamports) || setupLamports<0)) throw new Error('Invalid payout setup priority fee');
+      const setupPrice=(BigInt(setupLamports)*1_000_000n+BigInt(setupLimit)-1n)/BigInt(setupLimit);
+      const compute=row.kind==='setup_shares' ? [ComputeBudgetProgram.setComputeUnitLimit({units:setupLimit}),...(setupPrice>0n?[ComputeBudgetProgram.setComputeUnitPrice({microLamports:setupPrice})]:[])] : [];
+      const tx=new VersionedTransaction(new TransactionMessage({payerKey:payer.publicKey,recentBlockhash:block.blockhash,instructions:[...compute,...instructions]}).compileToV0Message());
       tx.sign([payer,...signers]);
       const signature=bs58.encode(tx.signatures[0]);
       if(signature===priorSignature || store.db.prepare('SELECT 1 FROM payout_attempts WHERE signature=?').get(signature)) throw new Error('Fresh blockhash not yet available for retry');
@@ -144,7 +149,7 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
       if(!status || !['confirmed','finalized'].includes(status.confirmationStatus)) {
         if(await connection.getBlockHeight('confirmed')>row.last_valid_height) { store.db.prepare("UPDATE transfers SET status='unknown',error='Blockhash expired; inspect signature before retry' WHERE id=?").run(id); throw new Error('Transaction outcome unknown'); }
         if(Date.now()-row.last_broadcast_at>=15000) {
-          await connection.sendRawTransaction(row.signed_tx,{skipPreflight:false,maxRetries:2}).catch(()=>{});
+          await connection.sendRawTransaction(row.signed_tx,{skipPreflight:false,maxRetries:2});
           store.db.prepare("UPDATE transfers SET status='submitted',last_broadcast_at=? WHERE id=?").run(Date.now(),id);
           store.attemptStatus(row.signature,'submitted');
         }
