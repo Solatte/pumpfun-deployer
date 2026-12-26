@@ -9,6 +9,14 @@ const require=createRequire(import.meta.url);
 const {bondingCurvePda,feeSharingConfigPda,OnlinePumpSdk,PUMP_SDK,canonicalPumpPoolPda}=require('@pump-fun/pump-sdk');
 const {PUMP_AMM_SDK}=require('@pump-fun/pump-sdk/swap');
 
+export function initialFeeShareholders(sharing, creator) {
+  if (sharing.adminRevoked || !sharing.admin.equals(creator)) throw new Error('Fee sharing is controlled by another authority or already finalized');
+  if (sharing.version !== 2 || sharing.shareholders.length !== 1 ||
+      !sharing.shareholders[0].address.equals(creator) || Number(sharing.shareholders[0].shareBps) !== 10000)
+    throw new Error('Fee sharing has unexpected shareholders; manual review required');
+  return [sharing.shareholders[0].address];
+}
+
 export function createService(config,store,wallets,{fetchImpl=fetch,connection:rawConnection=new Connection(config.RPC_URL,'confirmed')}={}) {
   const limits=createPayoutLimits(config,fetchImpl,rawConnection);
   const connection=limits.rpc;
@@ -73,8 +81,8 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
     if (sharing.shareholders.length===1 && sharing.shareholders[0].address.equals(new PublicKey(r.vault)) && Number(sharing.shareholders[0].shareBps)===10000 && sharing.adminRevoked) {
       store.activate(mint,null); return store.publicMint(mint);
     }
-    if (sharing.adminRevoked || !sharing.admin.equals(payer.publicKey) || sharing.shareholders.length) throw new Error('Fee sharing already configured by another authority');
-    const ix=await PUMP_SDK.updateFeeSharesV2({authority:payer.publicKey,mint:key,currentShareholders:[],newShareholders:[{address:new PublicKey(r.vault),shareBps:10000}],quoteMint:curve.quoteMint,bondingCurveComplete:curve.complete});
+    const currentShareholders=initialFeeShareholders(sharing,payer.publicKey);
+    const ix=await PUMP_SDK.updateFeeSharesV2({authority:payer.publicKey,mint:key,currentShareholders,newShareholders:[{address:new PublicKey(r.vault),shareBps:10000}],quoteMint:curve.quoteMint,bondingCurveComplete:curve.complete});
     const sweep=await PUMP_SDK.sweepCreatorFeeInstruction({payer:payer.publicKey,mint:key,creator:feeSharingConfigPda(key),quoteMint:curve.quoteMint});
     const tx=store.db.prepare("SELECT * FROM transfers WHERE mint=? AND kind='setup_shares' ORDER BY id DESC LIMIT 1").get(mint);
     const id=tx?.id??store.event(mint,'setup_shares',r.vault,0n,'planned');

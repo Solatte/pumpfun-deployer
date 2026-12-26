@@ -123,7 +123,7 @@ npm run build
 
 ## Integrated fee payouts
 
-Set `PUMPFOMO_API_KEY` and `PROJECT_VAULT` to enable the payout worker. `PROJECT_VAULT` is a Solana public address. `PAYOUT_CLAIM_INTERVAL_MINUTES` and `PAYOUT_DISBURSE_INTERVAL_MINUTES` default to 60; these intervals are saved when a new mint is enrolled. Wallet 1 pays for and signs Pump fee-sharing setup. The per-mint game-wallet secret is encrypted with `WALLET_ENCRYPTION_KEY` in `data/deployer.sqlite`.
+Set `PUMPFOMO_API_KEY` and `PROJECT_VAULT` to enable the payout worker. `PROJECT_VAULT` is a Solana public address. `PAYOUT_CLAIM_INTERVAL_MINUTES` and `PAYOUT_DISBURSE_INTERVAL_MINUTES` default to 60; these intervals are saved when a new mint is enrolled. Wallet 1 pays for and signs Pump fee-sharing setup. Setup replaces Pump's initial 100% wallet 1 share with a 100% share for the per-mint game wallet; Pump finalizes the share list in that update. An unexpected admin or initial share stops setup for review. The per-mint game-wallet secret is encrypted with `WALLET_ENCRYPTION_KEY` in `data/deployer.sqlite`.
 
 Newly confirmed launches are enrolled automatically. Setup may take several worker cycles while signed transactions confirm; inspect `GET /api/deploy/:jobId` for the separate payout status. Earlier launches are not automatically enrolled. To recover one, call `POST /api/payouts/enroll` with `{ "mint": "..." }`. An active enrollment returns `skipped`; a pending enrollment resumes setup. The mint must be a SOL-paired Pump mint owned by wallet 1. Graduated mints wait until their canonical PumpSwap pool is visible before setup continues.
 

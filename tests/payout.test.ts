@@ -1,13 +1,63 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Keypair } from '@solana/web3.js';
+import { Keypair, PublicKey, SystemProgram } from '@solana/web3.js';
 import { gameBps, equalShares, selectMarketCap, splitLamports } from '../src/payout-logic.js';
 import { openStore } from '../src/payout-store.js';
-import { createService } from '../src/payout-service.js';
+import { createService, initialFeeShareholders } from '../src/payout-service.js';
+
+const { PUMP_SDK, feeSharingConfigPda } = createRequire(import.meta.url)('@pump-fun/pump-sdk') as typeof import('@pump-fun/pump-sdk');
 
 describe('integrated payout ledger', () => {
+  it('uses only the creator-owned initial share for irreversible vault setup', () => {
+    const creator=Keypair.generate().publicKey;
+    const outsider=Keypair.generate().publicKey;
+    const initial={version:2,admin:creator,adminRevoked:false,shareholders:[{address:creator,shareBps:10000}]};
+    expect(initialFeeShareholders(initial,creator)).toEqual([creator]);
+    expect(() => initialFeeShareholders({...initial,admin:outsider},creator)).toThrow('another authority');
+    expect(() => initialFeeShareholders({...initial,adminRevoked:true},creator)).toThrow('already finalized');
+    expect(() => initialFeeShareholders({...initial,shareholders:[{address:outsider,shareBps:10000}]},creator)).toThrow('unexpected shareholders');
+    expect(() => initialFeeShareholders({...initial,shareholders:[]},creator)).toThrow('unexpected shareholders');
+    expect(() => initialFeeShareholders({...initial,version:1},creator)).toThrow('unexpected shareholders');
+  });
+  it('updates the initial creator share to the per-mint vault and activates after confirmation', async () => {
+    const dir=mkdtempSync(join(tmpdir(),'deployer-setup-'));
+    const payer=Keypair.generate();
+    const mint=Keypair.generate().publicKey;
+    let updated=false;
+    try {
+      const store=openStore(dir,'07'.repeat(32));
+      const vault=new PublicKey(store.register(mint.toBase58(),5,60).vault);
+      const sharingPda=feeSharingConfigPda(mint);
+      const curve={creator:sharingPda,quoteMint:PublicKey.default,complete:false};
+      const sharing=()=>({version:2,mint,admin:payer.publicKey,adminRevoked:updated,
+        shareholders:[{address:updated?vault:payer.publicKey,shareBps:10000}]});
+      const decodeCurve=vi.spyOn(PUMP_SDK,'decodeBondingCurve').mockReturnValue(curve as any);
+      const decodeSharing=vi.spyOn(PUMP_SDK,'decodeSharingConfig').mockImplementation(sharing as any);
+      const dummy=SystemProgram.transfer({fromPubkey:payer.publicKey,toPubkey:payer.publicKey,lamports:0});
+      const update=vi.spyOn(PUMP_SDK,'updateFeeSharesV2').mockResolvedValue(dummy);
+      const sweep=vi.spyOn(PUMP_SDK,'sweepCreatorFeeInstruction').mockResolvedValue(dummy);
+      try {
+        const connection:any={
+          getAccountInfo:vi.fn(async()=>({data:Buffer.alloc(0)})),
+          getLatestBlockhash:vi.fn(async()=>({blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:1_000_000})),
+          getSignatureStatuses:vi.fn(async()=>{updated=true;return {value:[{err:null,confirmationStatus:'confirmed'}]};})
+        };
+        const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58(),PAYOUT_RPC_RPS:1000},store,
+          {snapshot:()=>({wallets:[{keypair:payer}]})},{connection});
+        await service.setup(mint.toBase58());
+        expect(update).toHaveBeenCalledWith(expect.objectContaining({
+          authority:payer.publicKey,mint,currentShareholders:[payer.publicKey],
+          newShareholders:[{address:vault,shareBps:10000}]
+        }));
+        expect(store.get(mint.toBase58()).status).toBe('active');
+        expect(store.tx(1).status).toBe('confirmed');
+        expect(sweep).toHaveBeenCalled();
+      } finally { decodeCurve.mockRestore(); decodeSharing.mockRestore(); update.mockRestore(); sweep.mockRestore(); store.db.close(); }
+    } finally { rmSync(dir,{recursive:true,force:true}); }
+  });
   it('uses exact tier boundaries and deterministic shares', () => {
     expect([19999, 20000, 200000, 200001].map(gameBps)).toEqual([3000, 4000, 4000, 5000]);
     expect(splitLamports(101n, 3000)).toEqual({ game: 30n, personal: 71n });
