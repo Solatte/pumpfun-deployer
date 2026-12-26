@@ -86,7 +86,6 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
         const immediateBuyers = settings.mode === 'bundle'
           ? [...(creatorBuysAtCreation ? [creator] : []), ...bundledBuyers]
           : creatorBuysAtCreation ? [creator] : [];
-        if (settings.mode === 'single' && creatorBuysAtCreation && !creator.computePrice) throw new DeploymentConfigurationError('Single immediate buys require a nonzero compute price for Helius Sender');
         const bundledKeys = new Set(immediateBuyers.map(wallet => wallet.publicKey));
         const queuedBuyers = activeBuyers.filter(wallet => !bundledKeys.has(wallet.publicKey));
         const image = decodeImage(request.imageBase64, request.imageMimeType, config);
@@ -97,7 +96,7 @@ export function createDeployer(config: Config, deps: { pinata: PinataClient; sol
         const metadataUri = await deps.pinata.uploadFile(metadataFile(metadata));
         progress?.('metadata ready', { metadataUri });
         let result: DeployResult;
-        if (settings.mode === 'bundle' && immediateBuyers.length > 0) {
+        if (immediateBuyers.length > 0) {
           const bundleWallets = [{ ...creator, amountSol: creatorBuysAtCreation ? creator.amountSol : 0 }, ...bundledBuyers];
           progress?.('building bundle', { immediateBuyerCount: immediateBuyers.length });
           const created = await bundleBuilder.build({ name: request.name, symbol: request.symbol, uri: metadataUri, creator, buyers: immediateBuyers, jitoTipSol: settings.jitoTipSol, progress });

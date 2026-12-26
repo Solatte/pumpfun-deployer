@@ -141,10 +141,8 @@ describe('deployment orchestration', () => {
     });
   });
 
-  it.each([
-    [0, false],
-    [0.25, true]
-  ])('builds single creation locally with the configured creator amount', async (buyAmountSol) => {
+  it('builds create-only single launches for standard RPC', async () => {
+    const buyAmountSol = 0;
     const buildSingle = vi.fn(async (input: Record<string, unknown>) => {
       expect(input).toHaveProperty('creator', { ...wallet(buyAmountSol), computeLimit: 700_000, computePrice: 1_000 });
       expect(input).toHaveProperty('uri', 'https://gateway/metadata');
@@ -160,6 +158,44 @@ describe('deployment orchestration', () => {
     });
     const result = await deployer.deploy(`key-${buyAmountSol}`, request);
     expect(result).toMatchObject({ mint: 'Mint', signature: 'signature', metadataUri: 'https://gateway/metadata' });
+  });
+
+  it('submits a single immediate buy as one version-1 Jito transaction', async () => {
+    let submission: ReturnType<IdempotencyStore['getSubmission']>;
+    const idempotency = store();
+    idempotency.reserveSubmission = (value, sells, buys) => {
+      submission = value;
+      expect(value.signatures).toEqual(['create-buy-sig']);
+      expect(sells).toEqual([{ walletPublicKey: keypair.publicKey.toBase58(), buySignature: 'create-buy-sig', sellPercent: 0 }]);
+      expect(buys).toEqual([]);
+    };
+    idempotency.getSubmission = () => submission;
+    idempotency.setBundleId = (_key, bundleId) => { if (submission) submission.bundleId = bundleId; };
+    const build = vi.fn(async (input: any) => {
+      expect(input.buyers).toHaveLength(1);
+      expect(input.buyers[0]).toMatchObject({ publicKey: keypair.publicKey.toBase58(), amountSol: 0.8, computeLimit: 150_000, computePrice: 0 });
+      expect(input.jitoTipSol).toBe(0.03);
+      return { mint: 'Mint', mintSecretKey: 'secret', transactions: [{ transaction: 'v1-signed-bytes', signature: 'create-buy-sig', signers: [] }] };
+    });
+    const buildSingle = vi.fn();
+    const signAndSend = vi.fn();
+    const submitBundle = vi.fn(async (_bundle, selectedWallets, callbacks) => {
+      expect(selectedWallets).toHaveLength(1);
+      callbacks.beforeSend('Mint', ['create-buy-sig']);
+      callbacks.onBundleId('bundle-id');
+      return { bundleId: 'bundle-id', signatures: ['create-buy-sig'] };
+    });
+    const deployer = createDeployer(testConfig(), {
+      pinata: { uploadFile: vi.fn(async () => 'https://gateway/file') },
+      bundleBuilder: { build }, singleBuilder: { buildSingle },
+      solana: { signAndSend, submitBundle, checkBundle: vi.fn() }, idempotency,
+      wallets: { snapshot: () => ({ mode: 'single', jitoTipSol: 0.03, wallets: [{ ...wallet(0.8), computeLimit: 150_000, computePrice: 0 }] }) }
+    });
+    await expect(deployer.deploy('single-v1', request)).resolves.toMatchObject({ mint: 'Mint', signature: 'create-buy-sig', signatures: ['create-buy-sig'], bundleId: 'bundle-id', buyAmountSol: 0.8 });
+    expect(build).toHaveBeenCalledOnce();
+    expect(submitBundle).toHaveBeenCalledOnce();
+    expect(buildSingle).not.toHaveBeenCalled();
+    expect(signAndSend).not.toHaveBeenCalled();
   });
 
   it('coalesces concurrent requests with the same idempotency key', async () => {

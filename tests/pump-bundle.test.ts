@@ -184,8 +184,17 @@ describe('local Pump SDK creation bundle', () => {
     const connection: any = { getLatestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58() }) };
     const fetchTip = async () => new Response(JSON.stringify({ result: [tipAccount.toBase58()] }));
     const builder = createPumpBundleBuilder(testConfig(), fetchTip as typeof fetch, connection, adapter, { start() {}, async take() { return Keypair.generate(); } });
-    const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: 'https://example.com/metadata', creator, buyers: [creator], jitoTipSol: 0.0001 });
+    creator.computeLimit = 150_000;
+    creator.computePrice = 5_942_597;
+    const result = await builder.build({ name: 'Token', symbol: 'TKN', uri: `https://gateway.pinata.cloud/ipfs/${'b'.repeat(59)}`, creator, buyers: [creator], jitoTipSol: 0.0001 });
     expect(result.transactions).toHaveLength(1);
+    const wire = Buffer.from(result.transactions[0].transaction, 'base64');
+    expect(wire.length).toBeGreaterThan(1232);
+    expect(wire.length).toBeLessThanOrEqual(4096);
+    const compiled = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
+    const config = decompileTransactionMessage(compiled as any).config;
+    expect(config.computeUnitLimit).toBe(150_000);
+    expect(config.priorityFeeLamports).toBe(891_390n);
     const instructions = result.transactions.map(entry => v1Instructions(entry.transaction));
     expect(instructions[0].some(ix => ix.programAddress === PUMP_PROGRAM_ID.toBase58())).toBe(true);
     expect(instructions[0].filter(ix => ix.programAddress === PUMP_PROGRAM_ID.toBase58())).toHaveLength(2);
