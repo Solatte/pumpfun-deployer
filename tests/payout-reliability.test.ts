@@ -2,9 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Keypair } from '@solana/web3.js';
+import { ComputeBudgetProgram, Keypair } from '@solana/web3.js';
 import { openStore } from '../src/payout-store.js';
-import { createService } from '../src/payout-service.js';
+import { createService, payoutComputeBudget } from '../src/payout-service.js';
 import { createPayoutWorker } from '../src/payout-worker.js';
 import { RateGate, ProviderError, retryAfterMs, retryDelay, createPayoutLimits } from '../src/payout-limits.js';
 
@@ -14,6 +14,15 @@ function withStore(run: (store: any) => Promise<void> | void) {
 }
 
 describe('payout reliability', () => {
+  it('prices claim transactions with the payout priority fee', () => {
+    const instructions=payoutComputeBudget('claim',0.0005);
+    expect(instructions).toHaveLength(2);
+    expect(instructions.every(ix=>ix.programId.equals(ComputeBudgetProgram.programId))).toBe(true);
+    expect(instructions[0].data.readUInt32LE(1)).toBe(100_000);
+    expect(instructions[1].data.readBigUInt64LE(1)).toBe(5_000_000n);
+    expect(payoutComputeBudget('personal',0.0005)).toEqual([]);
+  });
+
   it('paces provider requests and honors Retry-After', async () => {
     let time=1000;
     const gate=new RateGate(2,()=>time,async ms=>{time+=ms;});
@@ -149,6 +158,27 @@ describe('payout reliability', () => {
     await expect(service.payout(mint)).rejects.toThrow('Claim awaiting reconciliation');
     expect(store.window(mint,end)).toBeUndefined();
     expect(store.get(mint).last_payout_end).toBe(row.last_payout_end);
+  }));
+
+  it('blocks a payout behind an unknown claim and wakes it after claim reconciliation', async () => withStore(async store => {
+    const mint=Keypair.generate().publicKey.toBase58();
+    store.register(mint,5,60); store.activate(mint,null);
+    const end=Date.now()-1;
+    store.db.prepare('UPDATE mints SET next_payout=? WHERE mint=?').run(end,mint);
+    const id=store.event(mint,'claim',store.get(mint).vault,0n,'unknown');
+    store.db.prepare('UPDATE transfers SET created_at=? WHERE id=?').run(end-1,id);
+    const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58()},store,
+      {snapshot:()=>({wallets:[{keypair:Keypair.generate()}]})},{connection:{}});
+    const worker=createPayoutWorker({PAYOUT_WORKERS:1},store,service);
+    worker.dispatch(); await worker.drain();
+    const job=store.db.prepare("SELECT * FROM payout_jobs WHERE mint=? AND kind='payout'").get(mint);
+    expect(job.state).toBe('blocked');
+    expect(job.attempts).toBe(1);
+    worker.dispatch(); await worker.drain();
+    expect(store.db.prepare('SELECT attempts FROM payout_jobs WHERE id=?').get(job.id).attempts).toBe(1);
+    store.db.prepare('UPDATE transfers SET applied=1,status=\'confirmed\' WHERE id=?').run(id);
+    store.claimDone(mint);
+    expect(store.db.prepare('SELECT state FROM payout_jobs WHERE id=?').get(job.id).state).toBe('queued');
   }));
 
   it('advances a zero window without calling PumpFomo', async () => withStore(async store => {

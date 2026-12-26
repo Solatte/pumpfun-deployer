@@ -176,7 +176,7 @@ export function openStore(dir, encryptionKey) {
     addPersonalDue(mint,amount) { const r=get(mint); db.prepare('UPDATE mints SET personal_due=? WHERE mint=?').run((BigInt(r.personal_due)+BigInt(amount)).toString(),mint); },
     subtractPersonalDue(mint,amount) { const r=get(mint); const n=BigInt(r.personal_due)-BigInt(amount); if(n<0n) throw new Error('Personal underflow'); db.prepare('UPDATE mints SET personal_due=? WHERE mint=?').run(n.toString(),mint); },
     claimLater(mint) { db.prepare('UPDATE mints SET claim_retry_at=? WHERE mint=?').run(Date.now()+60_000,mint); },
-    claimDone(mint) { const r=get(mint); db.prepare('UPDATE mints SET last_claim_end=?,next_claim=?,claim_retry_at=0 WHERE mint=?').run(r.next_claim,r.next_claim+r.claim_interval*60000,mint); },
+    claimDone(mint) { const r=get(mint); db.prepare('UPDATE mints SET last_claim_end=?,next_claim=?,claim_retry_at=0 WHERE mint=?').run(r.next_claim,r.next_claim+r.claim_interval*60000,mint); db.prepare("UPDATE payout_jobs SET state='queued',next_attempt_at=0,last_error=NULL,updated_at=? WHERE mint=? AND kind='payout' AND state='blocked' AND last_error LIKE 'Claim outcome unknown;%'").run(Date.now(),mint); },
     payoutLater(mint) { db.prepare('UPDATE mints SET payout_retry_at=? WHERE mint=?').run(Date.now()+60_000,mint); },
     payoutDone(mint,end) { const r=get(mint); db.prepare('UPDATE mints SET last_payout_end=?,next_payout=?,payout_retry_at=0 WHERE mint=?').run(end,end+r.payout_interval*60000,mint); }
   };

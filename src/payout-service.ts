@@ -17,6 +17,15 @@ export function initialFeeShareholders(sharing, creator) {
   return [sharing.shareholders[0].address];
 }
 
+export function payoutComputeBudget(kind, priorityFee=0.0005) {
+  if (!['setup_shares','claim'].includes(kind)) return [];
+  const units=kind==='claim'?100_000:300_000;
+  const lamports=Math.round(priorityFee*1_000_000_000);
+  if (!Number.isSafeInteger(lamports) || lamports<0) throw new Error('Invalid payout priority fee');
+  const price=(BigInt(lamports)*1_000_000n+BigInt(units)-1n)/BigInt(units);
+  return [ComputeBudgetProgram.setComputeUnitLimit({units}),...(price>0n?[ComputeBudgetProgram.setComputeUnitPrice({microLamports:price})]:[])];
+}
+
 export function createService(config,store,wallets,{fetchImpl=fetch,connection:rawConnection=new Connection(config.RPC_URL,'confirmed')}={}) {
   const limits=createPayoutLimits(config,fetchImpl,rawConnection);
   const connection=limits.rpc;
@@ -126,11 +135,7 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
     }
     if(row.status==='planned') {
       const block=await connection.getLatestBlockhash('confirmed');
-      const setupLimit=300_000;
-      const setupLamports=Math.round((config.PRIORITY_FEE??0.0005)*1_000_000_000);
-      if(row.kind==='setup_shares' && (!Number.isSafeInteger(setupLamports) || setupLamports<0)) throw new Error('Invalid payout setup priority fee');
-      const setupPrice=(BigInt(setupLamports)*1_000_000n+BigInt(setupLimit)-1n)/BigInt(setupLimit);
-      const compute=row.kind==='setup_shares' ? [ComputeBudgetProgram.setComputeUnitLimit({units:setupLimit}),...(setupPrice>0n?[ComputeBudgetProgram.setComputeUnitPrice({microLamports:setupPrice})]:[])] : [];
+      const compute=payoutComputeBudget(row.kind,config.PRIORITY_FEE??0.0005);
       const tx=new VersionedTransaction(new TransactionMessage({payerKey:payer.publicKey,recentBlockhash:block.blockhash,instructions:[...compute,...instructions]}).compileToV0Message());
       tx.sign([payer,...signers]);
       const signature=bs58.encode(tx.signatures[0]);
@@ -239,7 +244,11 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
   async function payout(mint) {
     const r=getMint(mint), start=r.last_payout_end, end=r.next_payout;
     const unsettledClaim=store.db.prepare("SELECT id FROM transfers WHERE mint=? AND kind='claim' AND applied=0 AND status!='failed' AND created_at<=? LIMIT 1").get(mint,end);
-    if(unsettledClaim) throw new Error('Claim awaiting reconciliation before payout window');
+    if(unsettledClaim) {
+      const claim=store.tx(unsettledClaim.id);
+      if(claim.status==='unknown') throw Object.assign(new Error('Claim outcome unknown; manual reconciliation required before payout window'),{permanent:true});
+      throw new Error('Claim awaiting reconciliation before payout window');
+    }
     const window=store.reserveWindow(mint,start,end);
     const pool=BigInt(window.reserved_lamports);
     if(!pool) { store.closeWindow(mint,end); store.payoutDone(mint,end); return; }
