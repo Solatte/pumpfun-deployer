@@ -4,6 +4,7 @@ import bs58 from 'bs58';
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { gameBps, splitLamports, equalShares, selectMarketCap } from './payout-logic.js';
 import { createPayoutLimits, ProviderError } from './payout-limits.js';
+import { createHeliusSender } from './helius-sender.js';
 
 const require=createRequire(import.meta.url);
 const {bondingCurvePda,feeSharingConfigPda,OnlinePumpSdk,PUMP_SDK,canonicalPumpPoolPda}=require('@pump-fun/pump-sdk');
@@ -26,12 +27,14 @@ export function payoutComputeBudget(kind, priorityFee=0.0005) {
   return [ComputeBudgetProgram.setComputeUnitLimit({units}),...(price>0n?[ComputeBudgetProgram.setComputeUnitPrice({microLamports:price})]:[])];
 }
 
-export function createService(config,store,wallets,{fetchImpl=fetch,connection:rawConnection=new Connection(config.RPC_URL,'confirmed')}={}) {
+export function createService(config,store,wallets,{fetchImpl=fetch,connection:rawConnection=new Connection(config.RPC_URL,'confirmed'),sender:providedSender=null}={}) {
   const limits=createPayoutLimits(config,fetchImpl,rawConnection);
   const connection=limits.rpc;
   const sdk=new OnlinePumpSdk(connection);
   const payer=wallets.snapshot().wallets[0]?.keypair;
   if (!payer) throw new Error('Wallet 1 is required for payouts');
+  let claimSender=providedSender;
+  const sender=()=>claimSender??(claimSender=createHeliusSender(config,fetchImpl,rawConnection));
   const personal=new PublicKey(config.PROJECT_VAULT);
   const getMint=m=>{ const r=store.get(m); if(!r) throw new Error('Mint not registered'); return r; };
 
@@ -137,13 +140,15 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
       const block=await connection.getLatestBlockhash('confirmed');
       const compute=payoutComputeBudget(row.kind,config.PRIORITY_FEE??0.0005);
       const tx=new VersionedTransaction(new TransactionMessage({payerKey:payer.publicKey,recentBlockhash:block.blockhash,instructions:[...compute,...instructions]}).compileToV0Message());
-      tx.sign([payer,...signers]);
-      const signature=bs58.encode(tx.signatures[0]);
+      const prepared=row.kind==='claim'
+        ? await sender().prepare(tx,[payer,...signers],config.PAYOUT_SENDER_TIP_SOL??0.00001)
+        : (tx.sign([payer,...signers]),{signed:tx.serialize(),signature:bs58.encode(tx.signatures[0])});
+      const {signature}=prepared;
       if(signature===priorSignature || store.db.prepare('SELECT 1 FROM payout_attempts WHERE signature=?').get(signature)) throw new Error('Fresh blockhash not yet available for retry');
       store.db.transaction(() => {
-        const changed=store.db.prepare("UPDATE transfers SET signature=?,signed_tx=?,last_valid_height=?,status='signed' WHERE id=? AND status='planned'").run(signature,Buffer.from(tx.serialize()),block.lastValidBlockHeight,id).changes;
+        const changed=store.db.prepare("UPDATE transfers SET signature=?,signed_tx=?,last_valid_height=?,status='signed' WHERE id=? AND status='planned'").run(signature,Buffer.from(prepared.signed),block.lastValidBlockHeight,id).changes;
         if(changed!==1) throw new Error('Another worker signed this transaction');
-        store.recordAttempt(id,signature,Buffer.from(tx.serialize()),block.lastValidBlockHeight);
+        store.recordAttempt(id,signature,Buffer.from(prepared.signed),block.lastValidBlockHeight);
       })();
       row=store.tx(id);
     }
@@ -154,7 +159,8 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
       if(!status || !['confirmed','finalized'].includes(status.confirmationStatus)) {
         if(await connection.getBlockHeight('confirmed')>row.last_valid_height) { store.db.prepare("UPDATE transfers SET status='unknown',error='Blockhash expired; inspect signature before retry' WHERE id=?").run(id); throw new Error('Transaction outcome unknown'); }
         if(Date.now()-row.last_broadcast_at>=15000) {
-          await connection.sendRawTransaction(row.signed_tx,{skipPreflight:false,maxRetries:2});
+          if(row.kind==='claim') await sender().send(row.signed_tx,row.signature);
+          else await connection.sendRawTransaction(row.signed_tx,{skipPreflight:false,maxRetries:2});
           store.db.prepare("UPDATE transfers SET status='submitted',last_broadcast_at=? WHERE id=?").run(Date.now(),id);
           store.attemptStatus(row.signature,'submitted');
         }
@@ -181,7 +187,8 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
       if(row.status==='unknown') continue;
       if(height>row.last_valid_height) { store.db.prepare("UPDATE transfers SET status='unknown',error='Blockhash expired; manual reconciliation required' WHERE id=?").run(row.id); store.attemptStatus(row.signature,'unknown'); continue; }
       if(Date.now()-row.last_broadcast_at>=15000) {
-        await connection.sendRawTransaction(row.signed_tx,{skipPreflight:false,maxRetries:2}).catch(()=>{});
+        if(row.kind==='claim') await sender().send(row.signed_tx,row.signature).catch(()=>{});
+        else await connection.sendRawTransaction(row.signed_tx,{skipPreflight:false,maxRetries:2}).catch(()=>{});
         store.db.prepare('UPDATE transfers SET last_broadcast_at=? WHERE id=?').run(Date.now(),row.id);
       }
     }

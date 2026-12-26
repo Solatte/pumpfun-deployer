@@ -8,9 +8,46 @@ import { gameBps, equalShares, selectMarketCap, splitLamports } from '../src/pay
 import { openStore } from '../src/payout-store.js';
 import { createService, initialFeeShareholders } from '../src/payout-service.js';
 
-const { PUMP_SDK, feeSharingConfigPda } = createRequire(import.meta.url)('@pump-fun/pump-sdk') as typeof import('@pump-fun/pump-sdk');
+const { PUMP_SDK, OnlinePumpSdk, feeSharingConfigPda } = createRequire(import.meta.url)('@pump-fun/pump-sdk') as typeof import('@pump-fun/pump-sdk');
 
 describe('integrated payout ledger', () => {
+  it('saves and sends the exact Helius Sender claim bytes', async () => {
+    const dir=mkdtempSync(join(tmpdir(),'deployer-claim-sender-'));
+    const payer=Keypair.generate(), mint=Keypair.generate().publicKey;
+    const store=openStore(dir,'08'.repeat(32));
+    store.register(mint.toBase58(),5,60); store.activate(mint.toBase58(),null);
+    const sharingPda=feeSharingConfigPda(mint);
+    const curve=vi.spyOn(PUMP_SDK,'decodeBondingCurve').mockReturnValue({creator:sharingPda,quoteMint:PublicKey.default,complete:false} as any);
+    const sharing=vi.spyOn(PUMP_SDK,'decodeSharingConfig').mockReturnValue({mint,adminRevoked:true,shareholders:[{address:new PublicKey(store.get(mint.toBase58()).vault),shareBps:10000}]} as any);
+    const instruction=SystemProgram.transfer({fromPubkey:payer.publicKey,toPubkey:payer.publicKey,lamports:0});
+    const distribute=vi.spyOn(OnlinePumpSdk.prototype,'buildDistributeCreatorFeesInstructions').mockResolvedValue({instructions:[instruction]} as any);
+    try {
+      const signed=Uint8Array.from([1,2,3,4]);
+      const sender={prepare:vi.fn(async()=>({signed,signature:'sender-claim-signature'})),send:vi.fn(async()=>{})};
+      const connection={
+        getAccountInfo:vi.fn(async()=>({data:Buffer.alloc(0)})),
+        getLatestBlockhash:vi.fn(async()=>({blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:999})),
+        getSignatureStatuses:vi.fn(async()=>({value:[null]})),
+        getBlockHeight:vi.fn(async()=>1),
+        sendRawTransaction:vi.fn()
+      };
+      const fetchImpl=vi.fn(async()=>({ok:true,status:200,headers:{get:()=>null},json:async()=>[{
+        chainId:'solana',dexId:'pumpfun',baseToken:{address:mint.toBase58()},quoteToken:{address:'So11111111111111111111111111111111111111112'},marketCap:20000,pairAddress:'pair'
+      }]}));
+      const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58(),PAYOUT_SENDER_TIP_SOL:0.00001,PAYOUT_RPC_RPS:1000},store,
+        {snapshot:()=>({wallets:[{keypair:payer}]})},{connection,fetchImpl,sender});
+      await expect(service.claim(mint.toBase58())).rejects.toThrow('Transaction awaiting confirmation');
+      const row=store.db.prepare("SELECT * FROM transfers WHERE mint=? AND kind='claim'").get(mint.toBase58());
+      expect(sender.prepare).toHaveBeenCalledWith(expect.any(VersionedTransaction),[payer],0.00001);
+      expect(Buffer.from(row.signed_tx)).toEqual(Buffer.from(signed));
+      expect(row.signature).toBe('sender-claim-signature');
+      expect(sender.send).toHaveBeenCalledWith(row.signed_tx,row.signature);
+      expect(connection.sendRawTransaction).not.toHaveBeenCalled();
+    } finally {
+      curve.mockRestore(); sharing.mockRestore(); distribute.mockRestore(); store.db.close(); rmSync(dir,{recursive:true,force:true});
+    }
+  });
+
   it('uses only the creator-owned initial share for irreversible vault setup', () => {
     const creator=Keypair.generate().publicKey;
     const outsider=Keypair.generate().publicKey;

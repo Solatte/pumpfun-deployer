@@ -27,6 +27,7 @@ const envSchema = z.object({
   PAYOUT_RPC_RPS: z.coerce.number().positive().max(20).default(2),
   PAYOUT_DEX_RPS: z.coerce.number().positive().max(5).default(5),
   PAYOUT_PUMPFOMO_RPS: z.coerce.number().positive().max(10).default(1),
+  PAYOUT_SENDER_TIP_SOL: z.coerce.number().min(0.000005).default(0.00001),
   PROJECT_VAULT: z.string().optional(),
   DATA_DIR: z.string().default('./data')
 });
