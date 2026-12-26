@@ -211,12 +211,15 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
   }
 
   async function settlePersonal(mint) {
-    const r=getMint(mint), due=BigInt(r.personal_due); if(!due) return;
-    let row=store.db.prepare("SELECT * FROM transfers WHERE mint=? AND kind='personal' AND applied=0 ORDER BY id LIMIT 1").get(mint);
+    const r=getMint(mint), due=BigInt(r.personal_due); if(!due) return true;
+    let row=store.db.prepare("SELECT * FROM transfers WHERE mint=? AND kind='personal' AND applied=0 AND status!='void' ORDER BY id LIMIT 1").get(mint);
+    if(row?.status==='unknown') throw Object.assign(new Error('Project transfer outcome unknown'),{permanent:true});
+    const recipient=await connection.getAccountInfo(personal,'confirmed');
+    if(!recipient && BigInt(row?.amount??due)<BigInt(await connection.getMinimumBalanceForRentExemption(0,'confirmed'))) return false;
     if(!row) row=store.tx(store.event(mint,'personal',personal.toBase58(),due,'planned'));
-    if(row.status==='unknown') throw Object.assign(new Error('Project transfer outcome unknown'),{permanent:true});
     await transfer(row.id,mint,personal.toBase58(),BigInt(row.amount));
     await applyTransfer(row.id);
+    return true;
   }
 
   async function claim(mint) {
@@ -250,6 +253,7 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
 
   async function payout(mint) {
     const r=getMint(mint), start=r.last_payout_end, end=r.next_payout;
+    if(r.last_claim_end<end) throw new Error('Claims have not reached payout window');
     const unsettledClaim=store.db.prepare("SELECT id FROM transfers WHERE mint=? AND kind='claim' AND applied=0 AND status!='failed' AND created_at<=? LIMIT 1").get(mint,end);
     if(unsettledClaim) {
       const claim=store.tx(unsettledClaim.id);
@@ -308,7 +312,10 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
     if(r.status!=='active') return;
     if(job.kind==='claim') { if(r.next_claim===job.window_end) await claim(job.mint); return; }
     if(job.kind==='payout') { if(r.next_payout===job.window_end) await payout(job.mint); return; }
-    if(job.kind==='project') { await settlePersonal(job.mint); return; }
+    if(job.kind==='project') {
+      if(await settlePersonal(job.mint)===false) throw Object.assign(new Error('Project transfer below recipient rent minimum; waiting for more fees'),{permanent:true});
+      return;
+    }
     throw new Error('Unknown payout job kind');
   }
   return {setup,validateMint,activate,verifyRouting,marketCap,claim,payout,runJob,reconcilePending,limits};

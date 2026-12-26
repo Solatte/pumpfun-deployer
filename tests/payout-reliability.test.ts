@@ -121,6 +121,7 @@ describe('payout reliability', () => {
     const connection={
       getLatestBlockhash:async()=>({blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:999}),
       getSignatureStatuses:async()=>({value:[++checks<3?{confirmationStatus:'confirmed',err:{InstructionError:[0,'Custom']}}:{confirmationStatus:'confirmed',err:null}]}),
+      getAccountInfo:async()=>({}),
       getBalance:async()=>100
     };
     const wallets={snapshot:()=>({wallets:[{keypair:payer}]})};
@@ -152,6 +153,7 @@ describe('payout reliability', () => {
     const mint=Keypair.generate().publicKey.toBase58(), payer=Keypair.generate();
     store.register(mint,60,60); store.activate(mint,null);
     const row=store.get(mint), end=row.next_payout;
+    store.db.prepare('UPDATE mints SET last_claim_end=? WHERE mint=?').run(end,mint);
     const id=store.event(mint,'claim',row.vault,0n,'submitted');
     store.db.prepare('UPDATE transfers SET created_at=? WHERE id=?').run(end-1,id);
     const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58()},store,{snapshot:()=>({wallets:[{keypair:payer}]})},{connection:{}});
@@ -160,11 +162,22 @@ describe('payout reliability', () => {
     expect(store.get(mint).last_payout_end).toBe(row.last_payout_end);
   }));
 
+  it('does not close a payout window while older claim windows remain', async () => withStore(async store => {
+    const mint=Keypair.generate().publicKey.toBase58();
+    store.register(mint,5,60); store.activate(mint,null);
+    const end=store.get(mint).next_payout;
+    const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58()},store,
+      {snapshot:()=>({wallets:[{keypair:Keypair.generate()}]})},{connection:{}});
+    await expect(service.payout(mint)).rejects.toThrow('Claims have not reached payout window');
+    expect(store.window(mint,end)).toBeUndefined();
+    expect(store.get(mint).next_payout).toBe(end);
+  }));
+
   it('blocks a payout behind an unknown claim and wakes it after claim reconciliation', async () => withStore(async store => {
     const mint=Keypair.generate().publicKey.toBase58();
     store.register(mint,5,60); store.activate(mint,null);
     const end=Date.now()-1;
-    store.db.prepare('UPDATE mints SET next_payout=? WHERE mint=?').run(end,mint);
+    store.db.prepare('UPDATE mints SET next_payout=?,last_claim_end=? WHERE mint=?').run(end,end,mint);
     const id=store.event(mint,'claim',store.get(mint).vault,0n,'unknown');
     store.db.prepare('UPDATE transfers SET created_at=? WHERE id=?').run(end-1,id);
     const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58()},store,
@@ -181,10 +194,27 @@ describe('payout reliability', () => {
     expect(store.db.prepare('SELECT state FROM payout_jobs WHERE id=?').get(job.id).state).toBe('queued');
   }));
 
+  it('defers a project transfer below recipient rent minimum until a later claim', async () => withStore(async store => {
+    const mint=Keypair.generate().publicKey.toBase58();
+    store.register(mint,5,60); store.activate(mint,null); store.addPersonalDue(mint,309712n);
+    const connection={getAccountInfo:async()=>null,getMinimumBalanceForRentExemption:async()=>329600};
+    const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58()},store,
+      {snapshot:()=>({wallets:[{keypair:Keypair.generate()}]})},{connection});
+    const worker=createPayoutWorker({PAYOUT_WORKERS:1},store,service);
+    worker.dispatch(); await worker.drain();
+    const job=store.db.prepare("SELECT * FROM payout_jobs WHERE mint=? AND kind='project'").get(mint);
+    expect(job.state).toBe('blocked');
+    expect(store.db.prepare("SELECT COUNT(*) AS count FROM transfers WHERE mint=? AND kind='personal'").get(mint).count).toBe(0);
+    store.addPersonalDue(mint,30000n);
+    store.claimDone(mint);
+    expect(store.db.prepare('SELECT state FROM payout_jobs WHERE id=?').get(job.id).state).toBe('queued');
+  }));
+
   it('advances a zero window without calling PumpFomo', async () => withStore(async store => {
     const mint=Keypair.generate().publicKey.toBase58(), payer=Keypair.generate();
     store.register(mint,60,60); store.activate(mint,null);
     const end=store.get(mint).next_payout;
+    store.db.prepare('UPDATE mints SET last_claim_end=? WHERE mint=?').run(end,mint);
     let calls=0;
     const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58(),PUMPFOMO_API_KEY:'test'},store,{snapshot:()=>({wallets:[{keypair:payer}]})},{fetchImpl:async()=>{calls++;throw new Error('unexpected fetch');},connection:{}});
     await service.payout(mint);
@@ -197,6 +227,7 @@ describe('payout reliability', () => {
     const mint=Keypair.generate().publicKey.toBase58(), payer=Keypair.generate();
     store.register(mint,60,60); store.activate(mint,null); store.addPool(mint,1n);
     const r=store.get(mint), end=r.next_payout;
+    store.db.prepare('UPDATE mints SET last_claim_end=? WHERE mint=?').run(end,mint);
     const callers=[Keypair.generate().publicKey.toBase58(),Keypair.generate().publicKey.toBase58()];
     const fetchImpl=async()=>({ok:true,status:200,headers:{get:()=>null},json:async()=>({data:{callouts:callers.map((userId,i)=>({coinMint:mint,calloutId:`c${i}`,createdAt:end-1,userId})),nextPageToken:''},meta:{fetchedAt:new Date(end+1).toISOString()}})});
     const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58(),PUMPFOMO_API_KEY:'test'},store,{snapshot:()=>({wallets:[{keypair:payer}]})},{fetchImpl,connection:{}});

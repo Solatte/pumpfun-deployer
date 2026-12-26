@@ -118,6 +118,8 @@ export function openStore(dir, encryptionKey) {
     enqueueDue(now=Date.now()) {
       const insert=db.prepare("INSERT OR IGNORE INTO payout_jobs(mint,kind,window_end,next_attempt_at,created_at,updated_at) VALUES(?,?,?,?,?,?)");
       return db.transaction(() => {
+        db.prepare("UPDATE payout_jobs SET state='complete',last_error=NULL,lease_token=NULL,lease_until=0,updated_at=? WHERE kind='claim' AND state IN ('queued','blocked') AND window_end<(SELECT next_claim FROM mints WHERE mint=payout_jobs.mint)").run(now);
+        db.prepare("UPDATE payout_jobs SET state='complete',last_error=NULL,lease_token=NULL,lease_until=0,updated_at=? WHERE kind='payout' AND state IN ('queued','blocked') AND window_end<(SELECT next_payout FROM mints WHERE mint=payout_jobs.mint)").run(now);
         for (const row of db.prepare("SELECT mint FROM mints WHERE status='pending' AND setup_retry_at<=?").all(now)) insert.run(row.mint,'setup',0,now,now,now);
         for (const row of db.prepare("SELECT mint,next_claim FROM mints WHERE status='active' AND next_claim<=? AND claim_retry_at<=?").all(now,now)) insert.run(row.mint,'claim',row.next_claim,now,now,now);
         for (const row of db.prepare("SELECT mint,next_payout FROM mints WHERE status='active' AND next_payout<=? AND payout_retry_at<=?").all(now,now)) insert.run(row.mint,'payout',row.next_payout,now,now,now);
@@ -141,7 +143,7 @@ export function openStore(dir, encryptionKey) {
       })();
     },
     heartbeatJob(id,token,leaseMs=120000) { return db.prepare("UPDATE payout_jobs SET lease_until=? WHERE id=? AND lease_token=? AND state='leased'").run(Date.now()+leaseMs,id,token).changes===1; },
-    finishJob(id,token) { return db.prepare("UPDATE payout_jobs SET state='complete',lease_token=NULL,lease_until=0,updated_at=? WHERE id=? AND lease_token=? AND state='leased'").run(Date.now(),id,token).changes===1; },
+    finishJob(id,token) { return db.prepare("UPDATE payout_jobs SET state='complete',lease_token=NULL,lease_until=0,last_error=NULL,updated_at=? WHERE id=? AND lease_token=? AND state='leased'").run(Date.now(),id,token).changes===1; },
     retryJob(id,token,error,nextAt,blocked=false) { return db.prepare("UPDATE payout_jobs SET state=?,lease_token=NULL,lease_until=0,last_error=?,next_attempt_at=?,updated_at=? WHERE id=? AND lease_token=? AND state='leased'").run(blocked?'blocked':'queued',error,nextAt,Date.now(),id,token).changes===1; },
     wakeJob(mint,kind) { db.prepare("UPDATE payout_jobs SET state='queued',next_attempt_at=0,last_error=NULL WHERE mint=? AND kind=? AND state='blocked'").run(mint,kind); },
     wakeProviderJobs(mint) { db.prepare("UPDATE payout_jobs SET state='queued',next_attempt_at=0,last_error=NULL WHERE mint=? AND state='blocked' AND (last_error LIKE '%HTTP 401%' OR last_error LIKE '%HTTP 402%' OR last_error LIKE '%HTTP 403%' OR last_error LIKE '% 401 %' OR last_error LIKE '% 402 %' OR last_error LIKE '% 403 %')").run(mint); },
@@ -176,7 +178,7 @@ export function openStore(dir, encryptionKey) {
     addPersonalDue(mint,amount) { const r=get(mint); db.prepare('UPDATE mints SET personal_due=? WHERE mint=?').run((BigInt(r.personal_due)+BigInt(amount)).toString(),mint); },
     subtractPersonalDue(mint,amount) { const r=get(mint); const n=BigInt(r.personal_due)-BigInt(amount); if(n<0n) throw new Error('Personal underflow'); db.prepare('UPDATE mints SET personal_due=? WHERE mint=?').run(n.toString(),mint); },
     claimLater(mint) { db.prepare('UPDATE mints SET claim_retry_at=? WHERE mint=?').run(Date.now()+60_000,mint); },
-    claimDone(mint) { const r=get(mint); db.prepare('UPDATE mints SET last_claim_end=?,next_claim=?,claim_retry_at=0 WHERE mint=?').run(r.next_claim,r.next_claim+r.claim_interval*60000,mint); db.prepare("UPDATE payout_jobs SET state='queued',next_attempt_at=0,last_error=NULL,updated_at=? WHERE mint=? AND kind='payout' AND state='blocked' AND last_error LIKE 'Claim outcome unknown;%'").run(Date.now(),mint); },
+    claimDone(mint) { const r=get(mint); db.prepare('UPDATE mints SET last_claim_end=?,next_claim=?,claim_retry_at=0 WHERE mint=?').run(r.next_claim,r.next_claim+r.claim_interval*60000,mint); db.prepare("UPDATE payout_jobs SET state='queued',next_attempt_at=0,last_error=NULL,updated_at=? WHERE mint=? AND kind='payout' AND state='blocked' AND last_error LIKE 'Claim outcome unknown;%'").run(Date.now(),mint); db.prepare("UPDATE payout_jobs SET state='queued',next_attempt_at=0,last_error=NULL,updated_at=? WHERE mint=? AND kind='project' AND state='blocked' AND last_error LIKE 'Project transfer below recipient rent minimum;%'").run(Date.now(),mint); },
     payoutLater(mint) { db.prepare('UPDATE mints SET payout_retry_at=? WHERE mint=?').run(Date.now()+60_000,mint); },
     payoutDone(mint,end) { const r=get(mint); db.prepare('UPDATE mints SET last_payout_end=?,next_payout=?,payout_retry_at=0 WHERE mint=?').run(end,end+r.payout_interval*60000,mint); }
   };

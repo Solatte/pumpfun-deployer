@@ -25,6 +25,7 @@ export function createPayoutWorker(config, store, service, {now=()=>Date.now(), 
       const message=error instanceof Error?error.message:String(error);
       const delay=/awaiting confirmation/i.test(message)?2000
         :/Claim awaiting reconciliation before payout window/i.test(message)?5000
+        :/Claims have not reached payout window/i.test(message)?30000
         :/No usable Pump SOL market cap|Ambiguous Pump market cap/i.test(message)?60000
         :/snapshot predates payout window/i.test(message)?5000
         :retryDelay(error,job.attempts,random);

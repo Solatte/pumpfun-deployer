@@ -132,6 +132,7 @@ describe('integrated payout ledger', () => {
       store.register(mint, 60, 60); store.activate(mint, null);
       store.addPool(mint, 10n);
       const row = store.get(mint), end = row.next_payout;
+      store.db.prepare('UPDATE mints SET last_claim_end=? WHERE mint=?').run(end,mint);
       const payer = Keypair.generate();
       let fetchedAt = new Date(end - 1).toISOString();
       const fetchImpl = async (url: URL) => ({ ok: true, json: async () => ({
