@@ -237,6 +237,38 @@ describe('payout reliability', () => {
     expect(store.get(mint).last_payout_end).toBe(end);
   }));
 
+  it('carries an empty payout below the rent minimum for a new project account', async () => withStore(async store => {
+    const mint=Keypair.generate().publicKey.toBase58();
+    store.register(mint,5,60); store.activate(mint,null); store.addPool(mint,132733n);
+    const r=store.get(mint), end=r.next_payout;
+    store.db.prepare('UPDATE mints SET last_claim_end=? WHERE mint=?').run(end,mint);
+    store.addCoverage(r.last_payout_end,end,'pumpfomo');
+    const connection={getMinimumBalanceForRentExemption:async()=>329600,getAccountInfo:async()=>null};
+    const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:Keypair.generate().publicKey.toBase58()},store,
+      {snapshot:()=>({wallets:[{keypair:Keypair.generate()}]})},{connection});
+    await service.payout(mint);
+    expect(store.window(mint,end).state).toBe('carried');
+    expect(store.get(mint).pool_lamports).toBe('132733');
+    expect(store.get(mint).last_payout_end).toBe(end);
+    expect(store.payoutRows(mint,r.last_payout_end,end)).toEqual([]);
+  }));
+
+  it('carries a reconciled void payout without creating a duplicate transfer', async () => withStore(async store => {
+    const mint=Keypair.generate().publicKey.toBase58(), recipient=Keypair.generate().publicKey.toBase58();
+    store.register(mint,5,60); store.activate(mint,null); store.addPool(mint,132733n);
+    const r=store.get(mint), end=r.next_payout;
+    store.db.prepare('UPDATE mints SET last_claim_end=? WHERE mint=?').run(end,mint);
+    store.addCoverage(r.last_payout_end,end,'pumpfomo');
+    store.reserveWindow(mint,r.last_payout_end,end);
+    store.event(mint,'empty',recipient,132733n,'void',{windowStart:r.last_payout_end,windowEnd:end});
+    const service=createService({RPC_URL:'http://localhost:8899',PROJECT_VAULT:recipient},store,
+      {snapshot:()=>({wallets:[{keypair:Keypair.generate()}]})},{connection:{}});
+    await service.payout(mint);
+    expect(store.window(mint,end).state).toBe('carried');
+    expect(store.get(mint).pool_lamports).toBe('132733');
+    expect(store.payoutRows(mint,r.last_payout_end,end)).toHaveLength(1);
+  }));
+
   it('holds a job on exhausted credits and backs off on a rate limit', async () => withStore(async store => {
     const mint=Keypair.generate().publicKey.toBase58();
     store.register(mint,60,60); store.activate(mint,null);

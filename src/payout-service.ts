@@ -289,10 +289,21 @@ export function createService(config,store,wallets,{fetchImpl=fetch,connection:r
       store.addCoverage(start,end,'pumpfomo');
     }
     let rows=store.payoutRows(mint,start,end);
+    if(rows.some(row=>row.status==='void')) {
+      if(rows.some(row=>row.status!=='void' || row.applied)) throw new Error('Partially voided payout requires manual review');
+      store.carryWindow(mint,end); store.payoutDone(mint,end); return;
+    }
     if(!rows.length) {
       const wallets=store.wallets(mint,start,end).filter(wallet=>wallet!==r.vault);
       if(wallets.length && pool<BigInt(wallets.length)) { store.carryWindow(mint,end); store.payoutDone(mint,end); return; }
       const shares=wallets.length?equalShares(pool,wallets):[{wallet:personal.toBase58(),lamports:pool}];
+      const rent=BigInt(await connection.getMinimumBalanceForRentExemption(0,'confirmed'));
+      for(const share of shares) {
+        if(share.lamports>=rent) continue;
+        if(!await connection.getAccountInfo(new PublicKey(share.wallet),'confirmed')) {
+          store.carryWindow(mint,end); store.payoutDone(mint,end); return;
+        }
+      }
       const kind=wallets.length?'callout':'empty';
       store.db.transaction(()=>{ for(const share of shares) store.event(mint,kind,share.wallet,share.lamports,'planned',{windowStart:start,windowEnd:end}); })();
       rows=store.payoutRows(mint,start,end);

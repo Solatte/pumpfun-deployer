@@ -140,7 +140,7 @@ describe('integrated payout ledger', () => {
         meta: { fetchedAt }
       }) });
       const wallets = { snapshot: () => ({ wallets: [{ keypair: payer }] }) };
-      const connection = { getLatestBlockhash: async () => ({ blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 999 }), getSignatureStatuses: async () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }) };
+      const connection = { getLatestBlockhash: async () => ({ blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 999 }), getSignatureStatuses: async () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }), getMinimumBalanceForRentExemption: async () => 329600, getAccountInfo: async () => ({ data: Buffer.alloc(0) }) };
       const service = createService({ RPC_URL: 'http://localhost:8899', PROJECT_VAULT: Keypair.generate().publicKey.toBase58(), PUMPFOMO_API_KEY: 'pf_live_test' }, store, wallets, { fetchImpl, connection });
       await expect(service.payout(mint)).rejects.toThrow('predates payout window');
       expect(store.get(mint).next_payout).toBe(end);
